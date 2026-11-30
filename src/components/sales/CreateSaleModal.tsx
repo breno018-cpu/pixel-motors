@@ -160,7 +160,19 @@ export function CreateSaleModal({
   }, [sellerStore, user, profile]);
 
   const initialStoreUuid = useMemo(() => {
-    if (sellerStore?.storeId) return sellerStore.storeId;
+    const raw = (sellerStore?.storeId || '').toLowerCase().trim();
+    if (raw === 'store-multimarcas' || raw === STORE_MONTESCLAROS_MULTIMARCAS_UUID || raw.includes('multimarcas')) {
+      return STORE_MONTESCLAROS_MULTIMARCAS_UUID;
+    }
+    if (raw === 'store-montesclaros' || raw === STORE_MONTESCLAROS_UUID || raw.includes('montes')) {
+      return STORE_MONTESCLAROS_UUID;
+    }
+    if (raw === 'store-divinopolis' || raw === STORE_DIVINOPOLIS_UUID || raw.includes('divin')) {
+      return STORE_DIVINOPOLIS_UUID;
+    }
+    if (sellerStore?.storeId && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(sellerStore.storeId)) {
+      return sellerStore.storeId;
+    }
     return isDirectMocUser ? STORE_MONTESCLAROS_UUID : STORE_DIVINOPOLIS_UUID;
   }, [sellerStore, isDirectMocUser]);
 
@@ -569,9 +581,11 @@ export function CreateSaleModal({
         effectiveStoreId === STORE_MONTESCLAROS_MULTIMARCAS_UUID ||
         effectiveStoreId === 'store-multimarcas' ||
         (effectiveStoreId || '').toLowerCase().includes('multimarcas') ||
-        storeId === STORE_MONTESCLAROS_MULTIMARCAS_UUID ||
-        storeId === 'store-multimarcas' ||
-        (storeId || '').toLowerCase().includes('multimarcas') ||
+        (!isRestrictedSeller && (
+          storeId === STORE_MONTESCLAROS_MULTIMARCAS_UUID ||
+          storeId === 'store-multimarcas' ||
+          (storeId || '').toLowerCase().includes('multimarcas')
+        )) ||
         sellerStore?.storeId === STORE_MONTESCLAROS_MULTIMARCAS_UUID;
 
       const isMoc =
@@ -727,24 +741,25 @@ export function CreateSaleModal({
         let targetStoreUuid: string | null = null;
         if (isUuid(effectiveStoreId)) {
           targetStoreUuid = effectiveStoreId;
+        } else if (isMultimarcas) {
+          targetStoreUuid = STORE_MONTESCLAROS_MULTIMARCAS_UUID;
+        } else if (isMoc) {
+          targetStoreUuid = STORE_MONTESCLAROS_UUID;
         } else {
-          const matchedDbStore = stores.find((s: any) =>
-            isUuid(s.id) && (
-              s.id === effectiveStoreId ||
-              (isMultimarcas && (s.name?.toLowerCase().includes('multimarcas') || s.id === STORE_MONTESCLAROS_MULTIMARCAS_UUID)) ||
-              (isMoc && !isMultimarcas && (s.name?.toLowerCase().includes('montes') || s.city?.toLowerCase().includes('montes'))) ||
-              (!isMoc && (s.name?.toLowerCase().includes('divin') || s.city?.toLowerCase().includes('divin')))
-            )
-          );
-          if (matchedDbStore && isUuid(matchedDbStore.id)) {
-            targetStoreUuid = matchedDbStore.id;
-          } else {
-            targetStoreUuid = isMultimarcas
-              ? STORE_MONTESCLAROS_MULTIMARCAS_UUID
-              : isMoc
-              ? STORE_MONTESCLAROS_UUID
-              : STORE_DIVINOPOLIS_UUID;
-          }
+          const matchedDbStore = stores.find((s: any) => {
+            if (!isUuid(s.id)) return false;
+            const sName = (s.name || '').toLowerCase();
+            const sCity = (s.city || '').toLowerCase();
+            const sIsMulti =
+              s.id === STORE_MONTESCLAROS_MULTIMARCAS_UUID ||
+              sName.includes('multimarcas') ||
+              sName.includes('seminovos');
+            if (sIsMulti) return false;
+            return s.id === effectiveStoreId || sName.includes('divin') || sCity.includes('divin');
+          });
+          targetStoreUuid = (matchedDbStore && isUuid(matchedDbStore.id))
+            ? matchedDbStore.id
+            : STORE_DIVINOPOLIS_UUID;
         }
 
         const finalFinInstallmentVal = finValNum > 0 ? (parseCurrency(finInstallmentValue) || (finInstallments > 0 ? finValNum / finInstallments : 0)) : null;

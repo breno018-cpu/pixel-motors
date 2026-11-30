@@ -1,5 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { Navigate } from 'react-router-dom';
+import { useAuth } from '@/contexts/AuthContext';
 import { DocxLivePreviewFrame } from '@/components/documents/DocxLivePreviewFrame';
+import { PdfLivePreviewFrame } from '@/components/documents/PdfLivePreviewFrame';
 import {
   FileText,
   Download,
@@ -16,6 +19,14 @@ import {
   FileUp,
   Printer,
   Sparkles,
+  MousePointerClick,
+  Bold,
+  AlignLeft,
+  AlignCenter,
+  AlignRight,
+  Eraser,
+  LayoutGrid,
+  Cloud,
 } from 'lucide-react';
 import { PageHeader } from '@/components/layout/PageHeader';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -48,7 +59,20 @@ import {
   CounterReceiptTemplate,
   DEFAULT_COUNTER_TEMPLATES,
   formatBRL,
+  formatCep,
+  formatCpfCnpj,
+  formatDateBrInput,
+  formatNineDigitSerial,
+  formatNineDigitSerialInput,
+  formatPhoneBr,
+  formatTimeBrInput,
   generateCounterReceiptPdf,
+  generateRandom4Digits,
+  generateUniqueRandom4Triple,
+  getUsedRandom4Codes,
+  registerUsedRandom4Codes,
+  PdfOverlayField,
+  PdfRecipientGridOverride,
   resolveCounterReceiptBody,
 } from '@/lib/counterReceiptPdf';
 import {
@@ -62,10 +86,53 @@ import {
   inspectDocxPlaceholders,
   saveDocxTemplateBlob,
 } from '@/lib/counterReceiptDocx';
+import {
+  buildAutoPlaceholderPdfOverlays,
+  deletePdfTemplateBlob,
+  detectPdfRecipientCells,
+  downloadPdfBlob,
+  extractPdfTextBlocks,
+  extractPdfTemplateVariables,
+  fillPdfTemplate,
+  getPdfTemplateBlob,
+  inspectPdfTemplate,
+  PdfTextBlock,
+  printPdfBlob,
+  savePdfTemplateBlob,
+} from '@/lib/counterReceiptPdfTemplate';
+import {
+  pullCounterReceiptCloudBackup,
+  pushCounterReceiptCloudBackup,
+} from '@/lib/counterReceiptCloudSync';
 
 const TEMPLATES_STORAGE_KEY = 'dealflow_counter_receipt_templates_v1';
 const HISTORY_STORAGE_KEY = 'dealflow_counter_receipt_history_v1';
-const SEQUENCE_STORAGE_KEY = 'dealflow_counter_receipt_seq_v1';
+const SEQUENCE_STORAGE_KEY = 'dealflow_counter_receipt_nf_seq_v3';
+const CATALOG_STORAGE_KEY = 'dealflow_counter_receipt_catalog_v1';
+
+interface CounterReceiptCatalogItem {
+  id: string;
+  code: string;
+  description: string;
+  color: string;
+  unitValue: number;
+  ibptFederalPct: number;
+  ibptStatePct: number;
+  updatedAt: string;
+}
+
+const DEFAULT_CATALOG_ITEMS: CounterReceiptCatalogItem[] = [
+  {
+    id: 'cat-default-001',
+    code: '001',
+    description: 'MOTO ELÉTRICA QUATRO E 500W — BATERIA DE LÍTIO',
+    color: 'BRANCA',
+    unitValue: 4500,
+    ibptFederalPct: 13.45,
+    ibptStatePct: 18.0,
+    updatedAt: new Date().toISOString(),
+  },
+];
 
 interface StorePreset {
   id: string;
@@ -109,29 +176,63 @@ const STORE_PRESETS: StorePreset[] = [
 
 const STANDARD_TOKEN_KEYS = new Set([
   'numero_recibo',
+  'numero',
   'data_emissao',
+  'emissao',
+  'emi_h',
+  'r',
+  '1',
+  '2',
   'loja_nome',
   'loja_cnpj',
   'loja_endereco',
   'loja_telefone',
   'cliente_nome',
+  'cliente_cpf',
+  'cpf',
   'cliente_documento',
   'cliente_endereco',
+  'endereco',
   'cliente_logradouro',
+  'bairro',
   'cliente_bairro',
+  'cep',
   'cliente_cep',
+  'municipio',
   'cliente_cidade',
+  'uf',
   'cliente_uf',
   'cliente_cidade_uf',
   'cliente_telefone',
+  'codigo',
+  'descricao_produto',
   'produto_descricao',
   'produto_cor',
   'produto_motor_chassi',
+  'q',
   'quantidade',
+  'valor_un',
+  'vu',
   'valor_unitario',
+  'v',
+  'vp',
+  'vr',
+  'valor',
+  'vl',
   'valor_total',
+  'ibpt',
+  'ibpt_simples',
+  'tributos',
+  'valor_tributos',
+  'tributos_valor',
+  'tributos_pct',
+  'tributos_federal',
+  'tributos_estadual',
   'forma_pagamento',
   'observacoes',
+  'canhoto',
+  'texto_canhoto',
+  'recebemos',
 ]);
 
 function getNextReceiptNumber(seq: number): string {
@@ -143,6 +244,14 @@ function getTodayBr(): string {
   return new Date().toLocaleDateString('pt-BR');
 }
 
+function getNowTimeBr(): string {
+  return new Date().toLocaleTimeString('pt-BR', {
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+}
+
 function formatFileSize(bytes?: number): string {
   if (!bytes) return '';
   if (bytes < 1024) return `${bytes} B`;
@@ -151,10 +260,21 @@ function formatFileSize(bytes?: number): string {
 }
 
 export default function CounterReceipts() {
+  const { isAdmin } = useAuth();
+  if (!isAdmin) {
+    return <Navigate to="/" replace />;
+  }
+  return <CounterReceiptsContent />;
+}
+
+function CounterReceiptsContent() {
   const { toast } = useToast();
   const [activeTab, setActiveTab] = useState<'emitir' | 'modelos' | 'historico'>('emitir');
   const docxUploadInputRef = useRef<HTMLInputElement | null>(null);
   const docxReplaceInputRef = useRef<HTMLInputElement | null>(null);
+  const pdfUploadInputRef = useRef<HTMLInputElement | null>(null);
+  const pdfReplaceInputRef = useRef<HTMLInputElement | null>(null);
+  const pdfLayoutImportInputRef = useRef<HTMLInputElement | null>(null);
   const emitPreviewIframeRef = useRef<HTMLIFrameElement | null>(null);
   const [emitDocxBlob, setEmitDocxBlob] = useState<Blob | null>(null);
   const [editorDocxBlob, setEditorDocxBlob] = useState<Blob | null>(null);
@@ -166,13 +286,44 @@ export default function CounterReceipts() {
   const [isRenderingEditorDocx, setIsRenderingEditorDocx] = useState(false);
   const [editorDocxMissing, setEditorDocxMissing] = useState(false);
 
+  // Estado para modelos PDF diretos (sem conversão)
+  const [emitPdfBlob, setEmitPdfBlob] = useState<Blob | null>(null);
+  const [isRenderingPdf, setIsRenderingPdf] = useState(false);
+  const [editorPdfBlob, setEditorPdfBlob] = useState<Blob | null>(null);
+  const [editorPdfOriginalBlob, setEditorPdfOriginalBlob] = useState<Blob | null>(null);
+  const [isRenderingEditorPdf, setIsRenderingEditorPdf] = useState(false);
+  const [editorPdfMissing, setEditorPdfMissing] = useState(false);
+  const [pdfRevision, setPdfRevision] = useState(0);
+  const [pdfEditorMode, setPdfEditorMode] = useState<'blocks' | 'overlays' | 'cells'>('overlays');
+  const [pdfEditorShowFilled, setPdfEditorShowFilled] = useState(true);
+  const [pdfBlocks, setPdfBlocks] = useState<PdfTextBlock[]>([]);
+  const [pdfBlockEdits, setPdfBlockEdits] = useState<Record<string, string>>({});
+  const [pdfBlockSearch, setPdfBlockSearch] = useState('');
+  const [focusedPdfBlockKey, setFocusedPdfBlockKey] = useState<string | null>(null);
+  const [selectedPdfOverlayId, setSelectedPdfOverlayId] = useState<string | null>(null);
+  const [pdfInsertMode, setPdfInsertMode] = useState(false);
+  const [pendingPdfInsertText, setPendingPdfInsertText] = useState<string>('{{cliente_nome}}');
+  const [selectedCellId, setSelectedCellId] = useState<string | null>(null);
+  const [isDetectingCells, setIsDetectingCells] = useState(false);
+
   // Modelos editáveis (texto + Word .docx)
   const [templates, setTemplates] = useState<CounterReceiptTemplate[]>(() => {
     try {
       const saved = localStorage.getItem(TEMPLATES_STORAGE_KEY);
       if (saved) {
         const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          // Descarta qualquer grade de células antiga (versão < 5 ou Linha 3 sem 4 células)
+          return parsed.map((tpl: CounterReceiptTemplate) => {
+            if (tpl?.pdfRecipientGrid) {
+              const r3Count = tpl.pdfRecipientGrid.origCells?.filter((c) => c.rowIndex === 2).length ?? 0;
+              if (tpl.pdfRecipientGrid.gridVersion !== 8 || r3Count !== 4) {
+                return { ...tpl, pdfRecipientGrid: undefined };
+              }
+            }
+            return tpl;
+          });
+        }
       }
     } catch {
       // fallback default
@@ -194,15 +345,17 @@ export default function CounterReceipts() {
     return [];
   });
 
-  // Sequencial interno (REC-YYYY-0001)
+  // Sequencial oficial de 9 dígitos da NF (começa em 000.000.012 e avança +1 a cada emissão/impressão)
   const [sequence, setSequence] = useState<number>(() => {
     try {
       const saved = Number(localStorage.getItem(SEQUENCE_STORAGE_KEY));
-      if (Number.isFinite(saved) && saved >= 1) return saved;
+      if (Number.isFinite(saved) && saved >= 1 && saved <= 999999999) {
+        return Math.floor(saved);
+      }
     } catch {
       // ignore
     }
-    return 1;
+    return 12;
   });
 
   useEffect(() => {
@@ -221,7 +374,17 @@ export default function CounterReceipts() {
     }
   }, [history]);
 
+  // Corrige automaticamente se o estado em memória (HMR) ainda estiver preso no número antigo 190.820.051
   useEffect(() => {
+    if (sequence >= 1000000) {
+      setSequence(12);
+      try {
+        localStorage.setItem(SEQUENCE_STORAGE_KEY, '12');
+      } catch {
+        // ignore
+      }
+      return;
+    }
     try {
       localStorage.setItem(SEQUENCE_STORAGE_KEY, String(sequence));
     } catch {
@@ -229,10 +392,127 @@ export default function CounterReceipts() {
     }
   }, [sequence]);
 
+  // Catálogo persistente de itens/produtos cadastrados (para preencher em 1 clique)
+  const [catalogItems, setCatalogItems] = useState<CounterReceiptCatalogItem[]>(() => {
+    try {
+      const saved = localStorage.getItem(CATALOG_STORAGE_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+      }
+    } catch {
+      // fallback default
+    }
+    return DEFAULT_CATALOG_ITEMS;
+  });
+  const [selectedCatalogId, setSelectedCatalogId] = useState<string>('');
+  const [showCatalogManager, setShowCatalogManager] = useState(false);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(CATALOG_STORAGE_KEY, JSON.stringify(catalogItems));
+    } catch {
+      // ignore
+    }
+  }, [catalogItems]);
+
+  // Sincronização em nuvem (Supabase Storage) dos modelos PDF/DOCX, layout, células, catálogo e sequência
+  const [isCloudSyncing, setIsCloudSyncing] = useState(false);
+  const hasAutoSyncedRef = useRef(false);
+
+  const handleSyncToCloud = async (silent = false) => {
+    setIsCloudSyncing(true);
+    try {
+      const res = await pushCounterReceiptCloudBackup({
+        templates,
+        catalogItems,
+        sequence,
+        history,
+        usedRandom4: Array.from(getUsedRandom4Codes()),
+      });
+      if (!silent) {
+        if (res.ok) {
+          toast({
+            title: 'Contrato e modelos salvos na nuvem!',
+            description: `Backup sincronizado (${res.uploadedBlobs} arquivo(s) PDF/Word + layout + catálogo + numeração).`,
+          });
+        } else {
+          toast({
+            title: 'Não foi possível enviar para a nuvem',
+            description: 'Verifique sua conexão e tente novamente.',
+            variant: 'destructive',
+          });
+        }
+      }
+    } finally {
+      setIsCloudSyncing(false);
+    }
+  };
+
+  useEffect(() => {
+    if (hasAutoSyncedRef.current) return;
+    hasAutoSyncedRef.current = true;
+
+    const hasLocalCustomTemplate = templates.some((t) => Boolean(t.pdfStorageKey || t.docxStorageKey));
+    if (hasLocalCustomTemplate) {
+      // Navegador já tem o modelo/contrato local: garante cópia atualizada na nuvem
+      void pushCounterReceiptCloudBackup({
+        templates,
+        catalogItems,
+        sequence,
+        history,
+        usedRandom4: Array.from(getUsedRandom4Codes()),
+      });
+    } else {
+      // Navegador novo (ex: produção após deploy): baixa automaticamente da nuvem
+      void (async () => {
+        setIsCloudSyncing(true);
+        try {
+          const cloud = await pullCounterReceiptCloudBackup();
+          if (cloud && Array.isArray(cloud.templates) && cloud.templates.length > 0) {
+            setTemplates(cloud.templates);
+            const preferred = cloud.templates.find((t) => t.pdfStorageKey || t.docxStorageKey) || cloud.templates[0];
+            if (preferred?.id) setSelectedTemplateId(preferred.id);
+            if (Array.isArray(cloud.catalogItems) && cloud.catalogItems.length > 0) {
+              setCatalogItems(cloud.catalogItems);
+            }
+            if (typeof cloud.sequence === 'number' && cloud.sequence >= 1 && cloud.sequence < 1000000) {
+              setSequence(cloud.sequence);
+            }
+            if (Array.isArray(cloud.history) && cloud.history.length > 0) {
+              setHistory(cloud.history);
+            }
+            if (Array.isArray(cloud.usedRandom4) && cloud.usedRandom4.length > 0) {
+              registerUsedRandom4Codes(cloud.usedRandom4);
+            }
+            setPdfRevision((r) => r + 1);
+            setDocxRevision((r) => r + 1);
+          }
+        } finally {
+          setIsCloudSyncing(false);
+        }
+      })();
+    }
+  }, []);
+
   // Estado do formulário de emissão
   const [selectedStoreId, setSelectedStoreId] = useState<string>('moc');
   const [selectedTemplateId, setSelectedTemplateId] = useState<string>(templates[0]?.id || '');
   const [issueDate, setIssueDate] = useState<string>(getTodayBr());
+  const [issueTime, setIssueTime] = useState<string>(getNowTimeBr());
+  const initialRandomTriple = useMemo(() => generateUniqueRandom4Triple(history), []);
+  const [random4R, setRandom4R] = useState<string>(initialRandomTriple[0]);
+  const [random4One, setRandom4One] = useState<string>(initialRandomTriple[1]);
+  const [random4Two, setRandom4Two] = useState<string>(initialRandomTriple[2]);
+
+  const commitAndRollRandomCodes = () => {
+    // Registra permanentemente os 3 códigos usados nesta emissão para NUNCA repetirem
+    registerUsedRandom4Codes([random4R, random4One, random4Two]);
+    const [nextR, nextOne, nextTwo] = generateUniqueRandom4Triple(history);
+    setRandom4R(nextR);
+    setRandom4One(nextOne);
+    setRandom4Two(nextTwo);
+  };
 
   const initialStore = STORE_PRESETS[0];
   const [storeName, setStoreName] = useState(initialStore.name);
@@ -247,14 +527,19 @@ export default function CounterReceipts() {
   const [customerAddress, setCustomerAddress] = useState('');
   const [customerNeighborhood, setCustomerNeighborhood] = useState('');
   const [customerCep, setCustomerCep] = useState('');
+  const [isLookingUpCep, setIsLookingUpCep] = useState(false);
+  const lastLookedUpCepRef = useRef<string>('');
   const [customerCity, setCustomerCity] = useState('MONTES CLAROS');
   const [customerUf, setCustomerUf] = useState('MG');
 
+  const [productCode, setProductCode] = useState('001');
   const [productDescription, setProductDescription] = useState('MOTO ELÉTRICA QUATRO E 500W — BATERIA DE LÍTIO');
   const [productColor, setProductColor] = useState('BRANCA');
   const [productSerial, setProductSerial] = useState('');
   const [quantity, setQuantity] = useState<number>(1);
   const [unitValue, setUnitValue] = useState<number>(4500);
+  const [ibptFederalPct, setIbptFederalPct] = useState<number>(13.45);
+  const [ibptStatePct, setIbptStatePct] = useState<number>(18.0);
   const [paymentMethod, setPaymentMethod] = useState('À Vista - Dinheiro / PIX');
   const [notes, setNotes] = useState('VEÍCULO ENTREGUE E QUITADO NO ATO.');
 
@@ -272,6 +557,50 @@ export default function CounterReceipts() {
   // Filtro do histórico
   const [historySearch, setHistorySearch] = useState('');
 
+  const handleCustomerCepChange = (raw: string) => {
+    const formatted = formatCep(raw);
+    setCustomerCep(formatted);
+
+    const digits = formatted.replace(/\D/g, '');
+    if (digits.length < 8) {
+      lastLookedUpCepRef.current = '';
+      return;
+    }
+    if (digits === lastLookedUpCepRef.current) return;
+    lastLookedUpCepRef.current = digits;
+
+    setIsLookingUpCep(true);
+    fetch(`https://viacep.com.br/ws/${digits}/json/`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { erro?: boolean; logradouro?: string; bairro?: string; localidade?: string; uf?: string } | null) => {
+        if (!data || data.erro) {
+          toast({
+            title: 'CEP não encontrado',
+            description: 'Verifique os 8 dígitos ou preencha bairro, município e UF manualmente.',
+            variant: 'destructive',
+          });
+          return;
+        }
+        if (data.logradouro) {
+          setCustomerAddress((prev) => (prev.trim() ? prev : data.logradouro!.toUpperCase()));
+        }
+        if (data.bairro) setCustomerNeighborhood(data.bairro.toUpperCase());
+        if (data.localidade) setCustomerCity(data.localidade.toUpperCase());
+        if (data.uf) setCustomerUf(data.uf.toUpperCase().slice(0, 2));
+
+        toast({
+          title: 'CEP encontrado!',
+          description: `${data.bairro || 'Bairro'} • ${data.localidade || ''}/${data.uf || ''} preenchidos automaticamente.`,
+        });
+      })
+      .catch(() => {
+        // fallback silencioso se sem internet
+      })
+      .finally(() => {
+        setIsLookingUpCep(false);
+      });
+  };
+
   const handleSelectStore = (id: string) => {
     setSelectedStoreId(id);
     const preset = STORE_PRESETS.find((s) => s.id === id);
@@ -284,28 +613,130 @@ export default function CounterReceipts() {
     }
   };
 
+  const handleSelectCatalogItem = (id: string) => {
+    setSelectedCatalogId(id);
+    const item = catalogItems.find((c) => c.id === id);
+    if (!item) return;
+    setProductCode(item.code);
+    setProductDescription(item.description);
+    setProductColor(item.color || '');
+    setUnitValue(item.unitValue);
+    setIbptFederalPct(item.ibptFederalPct);
+    setIbptStatePct(item.ibptStatePct);
+  };
+
+  const handleSaveCurrentItemToCatalog = () => {
+    const cleanDesc = productDescription.trim();
+    if (!cleanDesc) {
+      toast({
+        title: 'Informe a descrição do item',
+        description: 'Preencha a descrição do produto antes de salvar no cadastro.',
+        variant: 'destructive',
+      });
+      return;
+    }
+    const paddedCode = (productCode.trim() || '001').padStart(3, '0').slice(-3);
+    const nowIso = new Date().toISOString();
+
+    setCatalogItems((prev) => {
+      const existingIdx = prev.findIndex(
+        (c) => c.code === paddedCode || (selectedCatalogId && c.id === selectedCatalogId)
+      );
+      if (existingIdx >= 0) {
+        const updatedItem: CounterReceiptCatalogItem = {
+          ...prev[existingIdx],
+          code: paddedCode,
+          description: cleanDesc,
+          color: productColor.trim(),
+          unitValue: Math.max(0, Number(unitValue) || 0),
+          ibptFederalPct: Math.max(0, Number(ibptFederalPct) || 0),
+          ibptStatePct: Math.max(0, Number(ibptStatePct) || 0),
+          updatedAt: nowIso,
+        };
+        setSelectedCatalogId(updatedItem.id);
+        return prev.map((c, idx) => (idx === existingIdx ? updatedItem : c));
+      }
+      const newItem: CounterReceiptCatalogItem = {
+        id: `cat-${Date.now()}`,
+        code: paddedCode,
+        description: cleanDesc,
+        color: productColor.trim(),
+        unitValue: Math.max(0, Number(unitValue) || 0),
+        ibptFederalPct: Math.max(0, Number(ibptFederalPct) || 0),
+        ibptStatePct: Math.max(0, Number(ibptStatePct) || 0),
+        updatedAt: nowIso,
+      };
+      setSelectedCatalogId(newItem.id);
+      return [...prev, newItem];
+    });
+
+    setProductCode(paddedCode);
+    toast({
+      title: `Item ${paddedCode} salvo no cadastro!`,
+      description: `${cleanDesc} — R$ ${formatBRL(unitValue)} disponível para seleção em 1 clique.`,
+    });
+  };
+
+  const handlePrepareNewCatalogItem = () => {
+    const maxCode = catalogItems.reduce((acc, item) => {
+      const n = parseInt(item.code.replace(/\D/g, ''), 10);
+      return Number.isFinite(n) && n > acc ? n : acc;
+    }, 0);
+    const nextCode = String(maxCode + 1).padStart(3, '0').slice(-3);
+    setSelectedCatalogId('');
+    setProductCode(nextCode);
+    setProductDescription('');
+    setProductColor('');
+    setUnitValue(0);
+    toast({
+      title: `Pronto para cadastrar item ${nextCode}`,
+      description: 'Preencha descrição, cor e valor unitário e clique em "Salvar Item".',
+    });
+  };
+
+  const handleDeleteCatalogItem = (id: string) => {
+    setCatalogItems((prev) => prev.filter((c) => c.id !== id));
+    if (selectedCatalogId === id) setSelectedCatalogId('');
+    toast({ title: 'Item removido do cadastro' });
+  };
+
   const activeTemplate = useMemo(
     () => templates.find((t) => t.id === selectedTemplateId) || templates[0],
     [templates, selectedTemplateId]
   );
   const isActiveDocx = activeTemplate?.kind === 'docx';
+  const isActivePdf = activeTemplate?.kind === 'pdf';
 
-  // Variáveis customizadas (além das padrões) encontradas no .docx selecionado
+  // Variáveis customizadas (além das padrões) encontradas no .docx ou .pdf selecionado
   const extraDocxTokens = useMemo(() => {
-    if (!isActiveDocx || !activeTemplate?.detectedVariables) return [];
+    if ((!isActiveDocx && !isActivePdf) || !activeTemplate?.detectedVariables) return [];
     return activeTemplate.detectedVariables.filter((token) => {
-      const clean = token.replace(/^\{\{\s*|\s*\}\}$/g, '').trim();
+      const clean = token.replace(/^\{\{?\s*|\s*\}?\}$/g, '').trim().toLowerCase();
       return !STANDARD_TOKEN_KEYS.has(clean);
     });
-  }, [isActiveDocx, activeTemplate]);
+  }, [isActiveDocx, isActivePdf, activeTemplate]);
 
   const totalValue = useMemo(() => Math.max(0, (quantity || 1) * (unitValue || 0)), [quantity, unitValue]);
   const currentReceiptNumber = useMemo(() => getNextReceiptNumber(sequence), [sequence]);
+  const currentSerialNumber9 = useMemo(() => formatNineDigitSerial(sequence), [sequence]);
+
+  const handleManualSerialNumber9Change = (raw: string) => {
+    const digits = raw.replace(/\D/g, '').slice(-9);
+    const parsed = digits ? parseInt(digits, 10) : 1;
+    if (Number.isFinite(parsed) && parsed >= 1) {
+      setSequence(parsed);
+    }
+  };
 
   const draftDataWithoutBody = useMemo(
     () => ({
       receiptNumber: currentReceiptNumber,
+      serialNumber9: currentSerialNumber9,
       issueDate,
+      issueTime,
+      random4R,
+      random4One,
+      random4Two,
       storeName,
       storeCnpj,
       storeAddress,
@@ -319,19 +750,27 @@ export default function CounterReceipts() {
       customerCity,
       customerUf,
       customerPhone,
+      productCode,
       productDescription,
       productColor,
       productSerial,
       quantity: quantity || 1,
       unitValue: unitValue || 0,
       totalValue,
+      ibptFederalPct,
+      ibptStatePct,
       paymentMethod,
       notes,
       templateName: activeTemplate?.name || 'Recibo de Balcão',
     }),
     [
       currentReceiptNumber,
+      currentSerialNumber9,
       issueDate,
+      issueTime,
+      random4R,
+      random4One,
+      random4Two,
       storeName,
       storeCnpj,
       storeAddress,
@@ -345,12 +784,15 @@ export default function CounterReceipts() {
       customerCity,
       customerUf,
       customerPhone,
+      productCode,
       productDescription,
       productColor,
       productSerial,
       quantity,
       unitValue,
       totalValue,
+      ibptFederalPct,
+      ibptStatePct,
       paymentMethod,
       notes,
       activeTemplate,
@@ -363,9 +805,160 @@ export default function CounterReceipts() {
   );
 
   const renderedPreview = useMemo(() => {
-    if (!activeTemplate || isActiveDocx) return '';
+    if (!activeTemplate || isActiveDocx || isActivePdf) return '';
     return resolveCounterReceiptBody(activeTemplate.body, draftDataWithoutBody);
-  }, [activeTemplate, isActiveDocx, draftDataWithoutBody]);
+  }, [activeTemplate, isActiveDocx, isActivePdf, draftDataWithoutBody]);
+
+  // Gera o Blob PDF preenchido diretamente (sem conversão) em tempo real para a aba Emitir
+  useEffect(() => {
+    if (activeTab !== 'emitir' || !isActivePdf || !activeTemplate) {
+      setEmitPdfBlob(null);
+      return;
+    }
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      setIsRenderingPdf(true);
+      try {
+        const buffer = await getPdfTemplateBlob(activeTemplate.id);
+        if (!buffer || cancelled) {
+          if (!cancelled) setEmitPdfBlob(null);
+          return;
+        }
+        const filledBlob = await fillPdfTemplate(
+          buffer,
+          activeTemplate.pdfOverlays || [],
+          variableMap,
+          {
+            flattenForm: false,
+            defaultFontFamily: activeTemplate.pdfFontFamily || 'serif',
+            defaultFontWeight: activeTemplate.pdfFontWeight || 'normal',
+            verticalOffsetPt: activeTemplate.pdfVerticalOffsetPt ?? 0,
+            productLineOffsetPt: activeTemplate.pdfProductLineOffsetPt ?? 0,
+            recipientGrid: activeTemplate.pdfRecipientGrid,
+          }
+        );
+        if (!cancelled) setEmitPdfBlob(filledBlob);
+      } catch {
+        if (!cancelled) setEmitPdfBlob(null);
+      } finally {
+        if (!cancelled) setIsRenderingPdf(false);
+      }
+    }, 220);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [activeTab, isActivePdf, activeTemplate, variableMap, pdfRevision]);
+
+  // Carrega blocos de texto editáveis e o PDF original na aba Modelos
+  useEffect(() => {
+    if (activeTab !== 'modelos' || editingTemplate?.kind !== 'pdf') {
+      setEditorPdfBlob(null);
+      setEditorPdfOriginalBlob(null);
+      return;
+    }
+    let cancelled = false;
+    setEditorPdfMissing(false);
+    setSelectedPdfOverlayId(null);
+    setPdfInsertMode(false);
+    setPdfBlockSearch('');
+    setFocusedPdfBlockKey(null);
+
+    (async () => {
+      const buffer = await getPdfTemplateBlob(editingTemplate.id);
+      if (cancelled) return;
+      if (!buffer) {
+        setPdfBlocks([]);
+        setPdfBlockEdits({});
+        setEditorPdfBlob(null);
+        setEditorPdfOriginalBlob(null);
+        setEditorPdfMissing(true);
+        return;
+      }
+
+      const originalBlob = new Blob([buffer.slice(0)], { type: 'application/pdf' });
+      setEditorPdfOriginalBlob(originalBlob);
+
+      try {
+        const blocks = await extractPdfTextBlocks(buffer);
+        if (cancelled) return;
+        setPdfBlocks(blocks);
+
+        const existingByBlock = new Map<string, PdfOverlayField>();
+        for (const ov of editingTemplate.pdfOverlays || []) {
+          if (ov.sourceBlockKey) existingByBlock.set(ov.sourceBlockKey, ov);
+        }
+
+        const initialEdits: Record<string, string> = {};
+        blocks.forEach((b) => {
+          const saved = existingByBlock.get(b.blockKey);
+          initialEdits[b.blockKey] = saved ? saved.text : b.text;
+        });
+        setPdfBlockEdits(initialEdits);
+      } catch {
+        if (!cancelled) {
+          setPdfBlocks([]);
+          setPdfBlockEdits({});
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab, editingTemplate?.id, editingTemplate?.kind, pdfRevision]);
+
+  // Renderiza o PDF modificado em tempo real na aba Modelos (mostrando edições de blocos e campos)
+  useEffect(() => {
+    if (activeTab !== 'modelos' || editingTemplate?.kind !== 'pdf' || !editingTemplate) {
+      return;
+    }
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      setIsRenderingEditorPdf(true);
+      try {
+        const buffer = await getPdfTemplateBlob(editingTemplate.id);
+        if (!buffer || cancelled) return;
+        const overlays = editingTemplate.pdfOverlays || [];
+        const hasGridEdit = Boolean(editingTemplate.pdfRecipientGrid?.enabled);
+        if (overlays.length === 0 && !hasGridEdit) {
+          setEditorPdfBlob(new Blob([buffer.slice(0)], { type: 'application/pdf' }));
+          return;
+        }
+        const previewBlob = await fillPdfTemplate(buffer, overlays, variableMap, {
+          flattenForm: false,
+          defaultFontFamily: editingTemplate.pdfFontFamily || 'serif',
+          defaultFontWeight: editingTemplate.pdfFontWeight || 'normal',
+          verticalOffsetPt: editingTemplate.pdfVerticalOffsetPt ?? 0,
+          productLineOffsetPt: editingTemplate.pdfProductLineOffsetPt ?? 0,
+          recipientGrid: editingTemplate.pdfRecipientGrid,
+        });
+        if (!cancelled) setEditorPdfBlob(previewBlob);
+      } catch {
+        // mantém prévia anterior
+      } finally {
+        if (!cancelled) setIsRenderingEditorPdf(false);
+      }
+    }, 220);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [
+    activeTab,
+    editingTemplate?.id,
+    editingTemplate?.kind,
+    editingTemplate?.pdfOverlays,
+    editingTemplate?.pdfFontFamily,
+    editingTemplate?.pdfFontWeight,
+    editingTemplate?.pdfVerticalOffsetPt,
+    editingTemplate?.pdfProductLineOffsetPt,
+    editingTemplate?.pdfRecipientGrid,
+    variableMap,
+    pdfRevision,
+  ]);
 
   // Gera o Blob .docx preenchido em tempo real para o iframe isolado da aba Emitir
   useEffect(() => {
@@ -491,6 +1084,48 @@ export default function CounterReceipts() {
       return;
     }
 
+    if (isActivePdf && activeTemplate) {
+      const buffer = await getPdfTemplateBlob(activeTemplate.id);
+      if (!buffer) {
+        toast({
+          title: 'Arquivo PDF não encontrado',
+          description: 'Reimporte o arquivo .pdf na aba Modelos e tente novamente.',
+          variant: 'destructive',
+        });
+        return;
+      }
+      const filledBlob = await fillPdfTemplate(
+        buffer,
+        activeTemplate.pdfOverlays || [],
+        variableMap,
+        {
+          flattenForm: true,
+          defaultFontFamily: activeTemplate.pdfFontFamily || 'serif',
+          defaultFontWeight: activeTemplate.pdfFontWeight || 'normal',
+          verticalOffsetPt: activeTemplate.pdfVerticalOffsetPt ?? 0,
+          productLineOffsetPt: activeTemplate.pdfProductLineOffsetPt ?? 0,
+          recipientGrid: activeTemplate.pdfRecipientGrid,
+        }
+      );
+      const safeClient = customerName.replace(/[^a-zA-Z0-9]+/g, '_').slice(0, 28);
+      downloadPdfBlob(filledBlob, `Recibo_Balcao_${currentReceiptNumber}_${safeClient}.pdf`);
+
+      const finalDoc: CounterReceiptData = {
+        ...draftDataWithoutBody,
+        renderedBody: `[Modelo PDF Direto: ${activeTemplate.pdfFileName || activeTemplate.name}]`,
+      };
+      setHistory((prev) => [finalDoc, ...prev]);
+      setSequence((prev) => prev + 1);
+      setIssueTime(getNowTimeBr());
+      commitAndRollRandomCodes();
+
+      toast({
+        title: `PDF ${finalDoc.receiptNumber} gerado`,
+        description: 'Arquivo PDF original preenchido e baixado com 100% da formatação preservada.',
+      });
+      return;
+    }
+
     if (isActiveDocx && activeTemplate) {
       const buffer = await getDocxTemplateBlob(activeTemplate.id);
       if (!buffer) {
@@ -511,6 +1146,8 @@ export default function CounterReceipts() {
       };
       setHistory((prev) => [finalDoc, ...prev]);
       setSequence((prev) => prev + 1);
+      setIssueTime(getNowTimeBr());
+      commitAndRollRandomCodes();
 
       toast({
         title: `Word ${finalDoc.receiptNumber} gerado`,
@@ -527,6 +1164,7 @@ export default function CounterReceipts() {
     generateCounterReceiptPdf(finalDoc);
     setHistory((prev) => [finalDoc, ...prev]);
     setSequence((prev) => prev + 1);
+    commitAndRollRandomCodes();
 
     toast({
       title: `Recibo ${finalDoc.receiptNumber} gerado`,
@@ -547,11 +1185,566 @@ export default function CounterReceipts() {
     iframe.contentWindow.print();
   };
 
-  // Upload de novo modelo Word (.docx)
+  const handlePrintPdfPreview = () => {
+    if (!emitPdfBlob) {
+      toast({
+        title: 'Prévia ainda carregando',
+        description: 'Aguarde o PDF terminar de renderizar para imprimir.',
+      });
+      return;
+    }
+    printPdfBlob(emitPdfBlob);
+    // Registra a emissão impressa e avança automaticamente o sequencial de 9 dígitos (ex: 011 -> 012)
+    if (isActivePdf && activeTemplate) {
+      const printedDoc: CounterReceiptData = {
+        ...draftDataWithoutBody,
+        renderedBody: `[Modelo PDF Direto (Impresso): ${activeTemplate.pdfFileName || activeTemplate.name}]`,
+      };
+      setHistory((prev) => [printedDoc, ...prev]);
+      setSequence((prev) => prev + 1);
+      setIssueTime(getNowTimeBr());
+      commitAndRollRandomCodes();
+      toast({
+        title: `NF ${currentSerialNumber9} enviada para impressão`,
+        description: `Próximo número sequencial atualizado para ${formatNineDigitSerial(sequence + 1)}.`,
+      });
+    }
+  };
+
+  const isPdfFile = (file: File) =>
+    file.name.toLowerCase().endsWith('.pdf') || file.type === 'application/pdf';
+
+  // Lógica compartilhada de importação de novo PDF (.pdf)
+  const importNewPdfFile = async (file: File) => {
+    try {
+      const buffer = await file.arrayBuffer();
+      const inspection = await inspectPdfTemplate(buffer);
+      let extractedBlocks: PdfTextBlock[] = [];
+      try {
+        extractedBlocks = await extractPdfTextBlocks(buffer);
+      } catch {
+        extractedBlocks = [];
+      }
+      const autoOverlays = buildAutoPlaceholderPdfOverlays(extractedBlocks);
+      const id = `pdf-${Date.now()}`;
+      await savePdfTemplateBlob(id, buffer);
+
+      const detectedVariables = extractPdfTemplateVariables(autoOverlays, inspection.acroFields);
+      const cleanName = file.name.replace(/\.pdf$/i, '');
+      const newTpl: CounterReceiptTemplate = {
+        id,
+        name: cleanName,
+        subtitle: `Modelo PDF Direto • ${inspection.pageCount} pág.${detectedVariables.length > 0 ? ` • ${detectedVariables.length} variável(is) detectada(s)` : ''}`,
+        kind: 'pdf',
+        body: '',
+        pdfFileName: file.name,
+        pdfFileSize: file.size,
+        pdfPageCount: inspection.pageCount,
+        pdfAcroFields: inspection.acroFields,
+        pdfOverlays: autoOverlays,
+        detectedVariables,
+        updatedAt: new Date().toISOString(),
+      };
+
+      setTemplates((prev) => [newTpl, ...prev]);
+      setEditingTemplateId(id);
+      setSelectedTemplateId(id);
+      setPdfEditorMode('overlays');
+      setPdfRevision((r) => r + 1);
+      setActiveTab('modelos');
+
+      toast({
+        title: 'PDF importado com fidelidade 100%!',
+        description:
+          detectedVariables.length > 0
+            ? `${detectedVariables.length} identificador(es) {{...}} detectado(s) e mapeado(s) automaticamente! Já pode ir direto para Emitir Recibo.`
+            : 'Os textos do PDF foram extraídos para edição ao vivo, mantendo 100% das linhas e bordas intactas.',
+      });
+    } catch (err) {
+      toast({
+        title: 'Erro ao importar PDF',
+        description: err instanceof Error ? err.message : 'Verifique se o arquivo .pdf não está corrompido.',
+        variant: 'destructive',
+      });
+    }
+  };
+
+  // Lógica compartilhada de substituição de modelo atual por PDF (.pdf)
+  const replaceWithPdfFile = async (file: File) => {
+    if (!editingTemplate) return;
+    try {
+      const buffer = await file.arrayBuffer();
+      const inspection = await inspectPdfTemplate(buffer);
+      let extractedBlocks: PdfTextBlock[] = [];
+      try {
+        extractedBlocks = await extractPdfTextBlocks(buffer);
+      } catch {
+        extractedBlocks = [];
+      }
+      const autoOverlays = buildAutoPlaceholderPdfOverlays(extractedBlocks);
+      await savePdfTemplateBlob(editingTemplate.id, buffer);
+
+      // Preserva campos manuais anteriores + adiciona novos identificadores {{...}} detectados no PDF
+      const manualPrev =
+        editingTemplate.kind === 'pdf'
+          ? (editingTemplate.pdfOverlays || []).filter((o) => !o.sourceBlockKey)
+          : [];
+      const mergedOverlays = [...autoOverlays, ...manualPrev];
+      const detectedVariables = extractPdfTemplateVariables(mergedOverlays, inspection.acroFields);
+
+      handleUpdateEditingTemplate({
+        kind: 'pdf',
+        pdfFileName: file.name,
+        pdfFileSize: file.size,
+        pdfPageCount: inspection.pageCount,
+        pdfAcroFields: inspection.acroFields,
+        pdfOverlays: mergedOverlays,
+        detectedVariables,
+        subtitle: `Modelo PDF Direto • ${inspection.pageCount} pág.${detectedVariables.length > 0 ? ` • ${detectedVariables.length} variável(is) detectada(s)` : ''}`,
+      });
+      setPdfEditorMode('overlays');
+      setPdfRevision((r) => r + 1);
+      toast({
+        title: 'Arquivo PDF anexado ao modelo!',
+        description:
+          detectedVariables.length > 0
+            ? `${detectedVariables.length} identificador(es) {{...}} detectado(s) automaticamente para substituição!`
+            : `${inspection.pageCount} página(s) carregada(s) sem conversão.`,
+      });
+    } catch (err) {
+      toast({
+        title: 'Erro ao atualizar PDF',
+        description: err instanceof Error ? err.message : 'Arquivo inválido.',
+        variant: 'destructive',
+      });
+    }
+  };
+
+  // Upload de novo modelo PDF (.pdf) sem conversão
+  const handleUploadNewPdf = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (!isPdfFile(file)) {
+      toast({
+        title: 'Formato inválido',
+        description: 'Selecione um arquivo PDF (.pdf).',
+        variant: 'destructive',
+      });
+      return;
+    }
+    await importNewPdfFile(file);
+  };
+
+  // Substituir o arquivo .pdf de um modelo existente (mantendo os campos já posicionados!)
+  const handleReplacePdfFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !editingTemplate) return;
+    if (!isPdfFile(file)) {
+      toast({
+        title: 'Formato inválido',
+        description: 'Selecione um arquivo .pdf.',
+        variant: 'destructive',
+      });
+      return;
+    }
+    await replaceWithPdfFile(file);
+  };
+
+  const handleReprocessPdfFields = async (tpl: CounterReceiptTemplate) => {
+    const buffer = await getPdfTemplateBlob(tpl.id);
+    if (!buffer) {
+      toast({
+        title: 'Arquivo não encontrado',
+        description: 'Clique em Substituir .pdf para recarregar o arquivo.',
+        variant: 'destructive',
+      });
+      return;
+    }
+    try {
+      const inspection = await inspectPdfTemplate(buffer);
+      const extractedBlocks = await extractPdfTextBlocks(buffer);
+      const autoOverlays = buildAutoPlaceholderPdfOverlays(extractedBlocks);
+      const manualPrev = (tpl.pdfOverlays || []).filter((o) => !o.sourceBlockKey);
+      const mergedOverlays = [...autoOverlays, ...manualPrev];
+      const detectedVariables = extractPdfTemplateVariables(mergedOverlays, inspection.acroFields);
+
+      handleUpdateEditingTemplate({
+        pdfPageCount: inspection.pageCount,
+        pdfAcroFields: inspection.acroFields,
+        pdfOverlays: mergedOverlays,
+        detectedVariables,
+        subtitle: `Modelo PDF Direto • ${inspection.pageCount} pág.${detectedVariables.length > 0 ? ` • ${detectedVariables.length} variável(is) detectada(s)` : ''}`,
+      });
+      setPdfRevision((r) => r + 1);
+      toast({
+        title: 'Campos do PDF reprocessados!',
+        description: `${detectedVariables.length} identificador(es) mapeado(s) respeitando todas as bordas verticais.`,
+      });
+    } catch (err) {
+      toast({
+        title: 'Erro ao reprocessar PDF',
+        description: err instanceof Error ? err.message : 'Falha ao ler o arquivo.',
+        variant: 'destructive',
+      });
+    }
+  };
+
+  const handleSavePdfCalibration = () => {
+    try {
+      localStorage.setItem(TEMPLATES_STORAGE_KEY, JSON.stringify(templates));
+      toast({
+        title: 'Ajustes salvos permanentemente!',
+        description: 'Todas as posições, tamanhos, fontes e espaçamentos foram gravados neste modelo.',
+      });
+    } catch {
+      toast({
+        title: 'Erro ao salvar no navegador',
+        description: 'Use "Exportar Layout" para guardar uma cópia segura.',
+        variant: 'destructive',
+      });
+    }
+  };
+
+  const handleExportPdfLayout = (tpl: CounterReceiptTemplate) => {
+    const payload = {
+      version: 1,
+      templateName: tpl.name,
+      pdfFontFamily: tpl.pdfFontFamily || 'serif',
+      pdfFontWeight: tpl.pdfFontWeight || 'normal',
+      pdfVerticalOffsetPt: tpl.pdfVerticalOffsetPt ?? 0,
+      pdfProductLineOffsetPt: tpl.pdfProductLineOffsetPt ?? 0,
+      pdfRecipientGrid: tpl.pdfRecipientGrid,
+      pdfOverlays: tpl.pdfOverlays || [],
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `layout_${tpl.name.replace(/[^a-zA-Z0-9]+/g, '_')}.json`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+    toast({
+      title: 'Layout exportado (.json)',
+      description: 'Você pode importar este arquivo em qualquer computador para restaurar todos os ajustes.',
+    });
+  };
+
+  const handleImportPdfLayout = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !editingTemplate || editingTemplate.kind !== 'pdf') return;
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      if (!Array.isArray(parsed.pdfOverlays)) {
+        throw new Error('Arquivo de layout inválido.');
+      }
+      const detectedVariables = extractPdfTemplateVariables(
+        parsed.pdfOverlays,
+        editingTemplate.pdfAcroFields || []
+      );
+      handleUpdateEditingTemplate({
+        pdfFontFamily: parsed.pdfFontFamily || editingTemplate.pdfFontFamily || 'serif',
+        pdfFontWeight: parsed.pdfFontWeight || editingTemplate.pdfFontWeight || 'bold',
+        pdfVerticalOffsetPt:
+          typeof parsed.pdfVerticalOffsetPt === 'number'
+            ? parsed.pdfVerticalOffsetPt
+            : editingTemplate.pdfVerticalOffsetPt ?? 0,
+        pdfProductLineOffsetPt:
+          typeof parsed.pdfProductLineOffsetPt === 'number'
+            ? parsed.pdfProductLineOffsetPt
+            : editingTemplate.pdfProductLineOffsetPt ?? 0,
+        pdfRecipientGrid: parsed.pdfRecipientGrid || editingTemplate.pdfRecipientGrid,
+        pdfOverlays: parsed.pdfOverlays,
+        detectedVariables,
+      });
+      setPdfRevision((r) => r + 1);
+      toast({
+        title: 'Layout importado com sucesso!',
+        description: `${parsed.pdfOverlays.length} campo(s) calibrado(s) restaurado(s).`,
+      });
+    } catch (err) {
+      toast({
+        title: 'Erro ao importar layout',
+        description: err instanceof Error ? err.message : 'Selecione um arquivo .json válido.',
+        variant: 'destructive',
+      });
+    }
+  };
+
+  const handleDownloadOriginalPdf = async (tpl: CounterReceiptTemplate) => {
+    const buffer = await getPdfTemplateBlob(tpl.id);
+    if (!buffer) {
+      toast({
+        title: 'Arquivo não encontrado',
+        description: 'Reimporte o .pdf para poder baixá-lo novamente.',
+        variant: 'destructive',
+      });
+      return;
+    }
+    downloadPdfBlob(new Blob([buffer], { type: 'application/pdf' }), tpl.pdfFileName || `${tpl.name}.pdf`);
+  };
+
+  const updateEditingPdfOverlays = (nextOverlays: PdfOverlayField[]) => {
+    if (!editingTemplate || editingTemplate.kind !== 'pdf') return;
+    const detectedVariables = extractPdfTemplateVariables(nextOverlays, editingTemplate.pdfAcroFields || []);
+    handleUpdateEditingTemplate({
+      pdfOverlays: nextOverlays,
+      detectedVariables,
+    });
+  };
+
+  const handleAddPdfOverlayAt = (page: number, xPct: number, yPct: number, customText?: string) => {
+    if (!editingTemplate || editingTemplate.kind !== 'pdf') return;
+    const newField: PdfOverlayField = {
+      id: `ov-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      page,
+      xPct,
+      yPct,
+      widthPct: 0.32,
+      heightPct: 0.032,
+      text: customText ?? pendingPdfInsertText ?? '{{cliente_nome}}',
+      fontSize: 10,
+      bold: false,
+      color: '#000000',
+      align: 'left',
+      maskBackground: false,
+    };
+    const next = [...(editingTemplate.pdfOverlays || []), newField];
+    updateEditingPdfOverlays(next);
+    setSelectedPdfOverlayId(newField.id);
+    setPdfInsertMode(false);
+  };
+
+  const handleUpdatePdfOverlay = (id: string, patch: Partial<PdfOverlayField>) => {
+    if (!editingTemplate || editingTemplate.kind !== 'pdf') return;
+    const next = (editingTemplate.pdfOverlays || []).map((ov) =>
+      ov.id === id ? { ...ov, ...patch } : ov
+    );
+    updateEditingPdfOverlays(next);
+  };
+
+  const handleDeletePdfOverlay = (id: string) => {
+    if (!editingTemplate || editingTemplate.kind !== 'pdf') return;
+    const next = (editingTemplate.pdfOverlays || []).filter((ov) => ov.id !== id);
+    updateEditingPdfOverlays(next);
+    if (selectedPdfOverlayId === id) setSelectedPdfOverlayId(null);
+  };
+
+  // Detecta e abre a aba dedicada de Alterar Tamanhos das Células do bloco Destinatário no PDF
+  const handleDetectRecipientCells = async (forceRedetect = false) => {
+    if (!editingTemplate || editingTemplate.kind !== 'pdf') return;
+    setPdfEditorMode('cells');
+    setPdfInsertMode(false);
+    // Se o cache salvo for de uma versão anterior ou tiver Linha 3 com menos de 4 células, re-detecta automaticamente!
+    const existingGrid = editingTemplate.pdfRecipientGrid;
+    const row3Count = existingGrid?.origCells?.filter((c) => c.rowIndex === 2).length ?? 0;
+    if (!forceRedetect && existingGrid?.gridVersion === 8 && existingGrid?.origCells?.length && row3Count === 4) {
+      if (!selectedCellId) {
+        setSelectedCellId(existingGrid.origCells[0]?.id || null);
+      }
+      return;
+    }
+    setIsDetectingCells(true);
+    try {
+      const buffer = await getPdfTemplateBlob(editingTemplate.id);
+      if (!buffer) {
+        toast({
+          title: 'PDF não carregado',
+          description: 'Reimporte o arquivo .pdf para detectar as células.',
+          variant: 'destructive',
+        });
+        return;
+      }
+      const detected = await detectPdfRecipientCells(buffer, editingTemplate.pdfOverlays || []);
+      if (!detected || detected.origCells.length === 0) {
+        toast({
+          title: 'Células não encontradas automaticamente',
+          description: 'Não foi possível localizar o bloco Destinatário / Remetente neste PDF.',
+          variant: 'destructive',
+        });
+        return;
+      }
+      // Mantém enabled: false (0 = padrão original do PDF, sem alterar nada ao detectar!)
+      handleUpdateEditingTemplate({
+        pdfRecipientGrid: { ...detected, enabled: false },
+      });
+      setSelectedCellId(detected.origCells[0]?.id || null);
+      toast({
+        title: `${detected.origCells.length} células mapeadas (0 = padrão original)`,
+        description: 'O PDF original permanece intocado até você ajustar a largura de alguma célula.',
+      });
+    } finally {
+      setIsDetectingCells(false);
+    }
+  };
+
+  const handleUpdateCellWidthPct = (rowIdx: number, colIdx: number, nextPctRaw: number) => {
+    if (!editingTemplate?.pdfRecipientGrid) return;
+    const grid = editingTemplate.pdfRecipientGrid;
+    const row = [...(grid.rowColPcts[rowIdx] || [])];
+    if (row.length < 2 || colIdx < 0 || colIdx >= row.length) return;
+
+    // Ajusta a célula alvo e compensa na célula vizinha (mantendo a soma exata em 100%)
+    const neighborIdx = colIdx < row.length - 1 ? colIdx + 1 : colIdx - 1;
+    const pairSum = row[colIdx] + row[neighborIdx];
+    const minCell = 3;
+    const clamped = Math.max(minCell, Math.min(pairSum - minCell, Number(nextPctRaw.toFixed(1))));
+    const neighborVal = Math.max(minCell, Number((pairSum - clamped).toFixed(1)));
+
+    row[colIdx] = clamped;
+    row[neighborIdx] = neighborVal;
+
+    const nextRowColPcts = grid.rowColPcts.map((r, i) => (i === rowIdx ? row : r));
+    const hasAnyDiff = nextRowColPcts.some((rPcts, rI) =>
+      rPcts.some((val, cI) => {
+        const orig = grid.origCells.find((c) => c.rowIndex === rI && c.colIndex === cI);
+        return orig ? Math.abs(val - orig.widthPct) >= 0.05 : false;
+      })
+    );
+    handleUpdateEditingTemplate({
+      pdfRecipientGrid: {
+        ...grid,
+        enabled: hasAnyDiff,
+        rowColPcts: nextRowColPcts,
+      },
+    });
+  };
+
+  const handleUpdateRowHeightPt = (rowIdx: number, nextHeightRaw: number) => {
+    if (!editingTemplate?.pdfRecipientGrid) return;
+    const grid = editingTemplate.pdfRecipientGrid;
+    const clamped = Math.max(13, Math.min(50, Number(nextHeightRaw.toFixed(1))));
+    const nextHeights = grid.rowHeightsPt.map((h, i) => (i === rowIdx ? clamped : h));
+    handleUpdateEditingTemplate({
+      pdfRecipientGrid: {
+        ...grid,
+        enabled: true,
+        rowHeightsPt: nextHeights,
+      },
+    });
+  };
+
+  const handleUpdateCellLabel = (rowIdx: number, colIdx: number, nextLabel: string) => {
+    if (!editingTemplate?.pdfRecipientGrid) return;
+    const grid = editingTemplate.pdfRecipientGrid;
+    const nextLabels = grid.cellLabels.map((row, r) =>
+      r === rowIdx ? row.map((lbl, c) => (c === colIdx ? nextLabel : lbl)) : row
+    );
+    handleUpdateEditingTemplate({
+      pdfRecipientGrid: {
+        ...grid,
+        enabled: true,
+        cellLabels: nextLabels,
+      },
+    });
+  };
+
+  const handleResetRecipientCells = async () => {
+    if (!editingTemplate || editingTemplate.kind !== 'pdf') return;
+    const buffer = await getPdfTemplateBlob(editingTemplate.id);
+    if (!buffer) return;
+    const detected = await detectPdfRecipientCells(buffer, editingTemplate.pdfOverlays || []);
+    handleUpdateEditingTemplate({
+      pdfRecipientGrid: detected ? { ...detected, enabled: false } : undefined,
+    });
+    toast({
+      title: 'Células restauradas',
+      description: 'As proporções e alturas originais do PDF foram restauradas.',
+    });
+  };
+
+  // Auto-detecta a grade do Destinatário assim que um modelo PDF for aberto (garante ENDEREÇO e 0 = padrão original)
+  useEffect(() => {
+    if (!editingTemplate || editingTemplate.kind !== 'pdf' || isDetectingCells) {
+      return;
+    }
+    const g = editingTemplate.pdfRecipientGrid;
+    const r3Count = g?.origCells?.filter((c) => c.rowIndex === 2).length ?? 0;
+    if (!g || g.gridVersion !== 8 || r3Count !== 4) {
+      void (async () => {
+        const buffer = await getPdfTemplateBlob(editingTemplate.id);
+        if (!buffer) return;
+        const detected = await detectPdfRecipientCells(buffer, editingTemplate.pdfOverlays || []);
+        if (detected && detected.origCells.length > 0) {
+          handleUpdateEditingTemplate({
+            pdfRecipientGrid: { ...detected, enabled: false },
+          });
+        }
+      })();
+    }
+  }, [editingTemplate?.id, editingTemplate?.kind, editingTemplate?.pdfRecipientGrid?.gridVersion]);
+
+  const handleDuplicatePdfOverlay = (ov: PdfOverlayField) => {
+    if (!editingTemplate || editingTemplate.kind !== 'pdf') return;
+    const copy: PdfOverlayField = {
+      ...ov,
+      id: `ov-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      sourceBlockKey: undefined,
+      yPct: Math.min(0.95, ov.yPct + 0.035),
+    };
+    const next = [...(editingTemplate.pdfOverlays || []), copy];
+    updateEditingPdfOverlays(next);
+    setSelectedPdfOverlayId(copy.id);
+  };
+
+  // Edita diretamente um bloco de texto extraído do PDF (igual ao editor do Word .docx)
+  const handleEditPdfBlock = (block: PdfTextBlock, newText: string) => {
+    if (!editingTemplate || editingTemplate.kind !== 'pdf') return;
+    setPdfBlockEdits((prev) => ({ ...prev, [block.blockKey]: newText }));
+
+    const currentOverlays = editingTemplate.pdfOverlays || [];
+    const existingIdx = currentOverlays.findIndex((o) => o.sourceBlockKey === block.blockKey);
+
+    // Se o usuário voltou ao texto original do PDF, remove a sobreposição para manter o texto nativo
+    if (newText === block.text) {
+      if (existingIdx !== -1) {
+        const next = currentOverlays.filter((o) => o.sourceBlockKey !== block.blockKey);
+        updateEditingPdfOverlays(next);
+      }
+      return;
+    }
+
+    if (existingIdx !== -1) {
+      const next = currentOverlays.map((o, idx) =>
+        idx === existingIdx ? { ...o, text: newText } : o
+      );
+      updateEditingPdfOverlays(next);
+    } else {
+      const newOverlay: PdfOverlayField = {
+        id: `ov-blk-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        sourceBlockKey: block.blockKey,
+        page: block.page,
+        xPct: block.xPct,
+        origXPct: block.origXPct,
+        yPct: block.yPct,
+        origYPct: block.yPct,
+        widthPct: block.availableWidthPct,
+        maskWidthPct: block.origWidthPct,
+        heightPct: block.heightPct,
+        text: newText,
+        fontSize: block.fontSize,
+        color: '#000000',
+        align: block.align,
+        maskBackground: true,
+      };
+      updateEditingPdfOverlays([...currentOverlays, newOverlay]);
+    }
+  };
+
+  // Upload de novo modelo Word (.docx) — também aceita .pdf automaticamente
   const handleUploadNewDocx = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
+    if (isPdfFile(file)) {
+      await importNewPdfFile(file);
+      return;
+    }
     if (!file.name.toLowerCase().endsWith('.docx')) {
       toast({
         title: 'Formato inválido',
@@ -602,11 +1795,15 @@ export default function CounterReceipts() {
     }
   };
 
-  // Substituir o arquivo .docx de um modelo existente
+  // Substituir o arquivo .docx de um modelo existente — também aceita trocar por .pdf
   const handleReplaceDocxFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file || !editingTemplate) return;
+    if (isPdfFile(file)) {
+      await replaceWithPdfFile(file);
+      return;
+    }
     if (!file.name.toLowerCase().endsWith('.docx')) {
       toast({
         title: 'Formato inválido',
@@ -684,15 +1881,20 @@ export default function CounterReceipts() {
   };
 
   const handleDuplicateTemplate = async (tpl: CounterReceiptTemplate) => {
-    const newId = `${tpl.kind === 'docx' ? 'docx' : 'tpl'}-${Date.now()}`;
+    const prefix = tpl.kind === 'docx' ? 'docx' : tpl.kind === 'pdf' ? 'pdf' : 'tpl';
+    const newId = `${prefix}-${Date.now()}`;
     if (tpl.kind === 'docx') {
       const buf = await getDocxTemplateBlob(tpl.id);
       if (buf) await saveDocxTemplateBlob(newId, buf);
+    } else if (tpl.kind === 'pdf') {
+      const buf = await getPdfTemplateBlob(tpl.id);
+      if (buf) await savePdfTemplateBlob(newId, buf);
     }
     const copy: CounterReceiptTemplate = {
       ...tpl,
       id: newId,
       name: `${tpl.name} (Cópia)`,
+      pdfOverlays: tpl.pdfOverlays ? tpl.pdfOverlays.map((o) => ({ ...o })) : undefined,
       updatedAt: new Date().toISOString(),
     };
     setTemplates((prev) => [...prev, copy]);
@@ -712,6 +1914,8 @@ export default function CounterReceipts() {
     const target = templates.find((t) => t.id === id);
     if (target?.kind === 'docx') {
       await deleteDocxTemplateBlob(id).catch(() => {});
+    } else if (target?.kind === 'pdf') {
+      await deletePdfTemplateBlob(id).catch(() => {});
     }
     const next = templates.filter((t) => t.id !== id);
     setTemplates(next);
@@ -729,6 +1933,46 @@ export default function CounterReceipts() {
 
   const handleInsertVariable = (token: string) => {
     if (!editingTemplate) return;
+    if (editingTemplate.kind === 'pdf') {
+      if (pdfEditorMode === 'blocks') {
+        const focusedBlock = pdfBlocks.find((b) => b.blockKey === focusedPdfBlockKey);
+        if (focusedBlock) {
+          const current = pdfBlockEdits[focusedBlock.blockKey] ?? focusedBlock.text;
+          const nextVal = current ? `${current}${current.endsWith(' ') ? '' : ' '}${token}` : token;
+          handleEditPdfBlock(focusedBlock, nextVal);
+          toast({
+            title: `Variável inserida no PDF: ${token}`,
+            description: 'Prévia do PDF atualizada em tempo real.',
+          });
+          return;
+        }
+        toast({
+          title: 'Selecione um bloco de texto do PDF primeiro',
+          description: `Clique em qualquer bloco da lista abaixo e depois clique em ${token} para inserir direto.`,
+        });
+        return;
+      }
+
+      const selected = (editingTemplate.pdfOverlays || []).find((o) => o.id === selectedPdfOverlayId);
+      if (selected) {
+        const nextText = selected.text
+          ? `${selected.text}${selected.text.endsWith(' ') ? '' : ' '}${token}`
+          : token;
+        handleUpdatePdfOverlay(selected.id, { text: nextText });
+        toast({
+          title: `Variável inserida no campo: ${token}`,
+          description: 'Arraste ou ajuste o tamanho diretamente sobre o PDF.',
+        });
+        return;
+      }
+      setPendingPdfInsertText(token);
+      setPdfInsertMode(true);
+      toast({
+        title: `Clique no PDF para posicionar ${token}`,
+        description: 'Clique no local exato da página onde este dado deve aparecer.',
+      });
+      return;
+    }
     if (editingTemplate.kind === 'docx') {
       if (focusedDocxBlockKey && focusedDocxBlockKey in docxBlockEdits) {
         const current = docxBlockEdits[focusedDocxBlockKey] || '';
@@ -766,27 +2010,67 @@ export default function CounterReceipts() {
 
   return (
     <div className="space-y-6 pb-10">
-      {/* Inputs ocultos de upload .docx */}
+      {/* Inputs ocultos de upload .docx e .pdf */}
       <input
         ref={docxUploadInputRef}
         type="file"
-        accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        accept=".docx,.pdf,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
         className="hidden"
         onChange={handleUploadNewDocx}
       />
       <input
         ref={docxReplaceInputRef}
         type="file"
-        accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        accept=".docx,.pdf,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
         className="hidden"
         onChange={handleReplaceDocxFile}
+      />
+      <input
+        ref={pdfUploadInputRef}
+        type="file"
+        accept=".pdf,application/pdf"
+        className="hidden"
+        onChange={handleUploadNewPdf}
+      />
+      <input
+        ref={pdfReplaceInputRef}
+        type="file"
+        accept=".pdf,application/pdf"
+        className="hidden"
+        onChange={handleReplacePdfFile}
+      />
+      <input
+        ref={pdfLayoutImportInputRef}
+        type="file"
+        accept=".json,application/json"
+        className="hidden"
+        onChange={handleImportPdfLayout}
       />
 
       <PageHeader
         title="Recibo de Balcão"
-        description="Módulo administrativo exclusivo (Dono, Gerente e Admin) com suporte a modelos prontos em Word (.docx) mantendo 100% do formato original e preenchimento automático de variáveis."
+        description="Módulo exclusivo do Administrador com suporte a modelos PDF diretos (sem conversão, 100% fiel), Word (.docx), catálogo de itens e sincronização em nuvem."
         actions={
           <div className="flex flex-wrap items-center gap-2">
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={isCloudSyncing}
+              className="gap-1.5 border-blue-500/40 text-blue-700 dark:text-blue-400 hover:bg-blue-500/10"
+              onClick={() => void handleSyncToCloud(false)}
+              title="Salva o contrato PDF, posições, células, catálogo e numeração na nuvem para qualquer navegador/produção"
+            >
+              <Cloud className={`w-4 h-4 ${isCloudSyncing ? 'animate-pulse' : ''}`} />
+              {isCloudSyncing ? 'Sincronizando...' : 'Salvar na Nuvem'}
+            </Button>
+            <Button
+              size="sm"
+              className="gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white"
+              onClick={() => pdfUploadInputRef.current?.click()}
+            >
+              <FileUp className="w-4 h-4" />
+              Importar PDF Direto (.pdf)
+            </Button>
             <Button
               size="sm"
               variant="outline"
@@ -794,7 +2078,7 @@ export default function CounterReceipts() {
               onClick={() => docxUploadInputRef.current?.click()}
             >
               <FileUp className="w-4 h-4" />
-              Importar Modelo Word (.docx)
+              Importar Word (.docx)
             </Button>
             <Badge variant="outline" className="gap-1.5 px-3 py-1 text-xs border-amber-500/40 text-amber-600 dark:text-amber-400">
               <ShieldCheck className="w-3.5 h-3.5" />
@@ -836,13 +2120,13 @@ export default function CounterReceipts() {
                     </CardDescription>
                   </div>
                   <Badge variant="secondary" className="font-mono text-xs">
-                    Próximo Nº: {currentReceiptNumber}
+                    Próximo Nº NF: {currentSerialNumber9}
                   </Badge>
                 </div>
               </CardHeader>
               <CardContent className="space-y-5">
-                {/* Seleção de Loja, Modelo e Data */}
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                {/* Seleção de Loja, Modelo, Data e Número de Série */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
                   <div className="space-y-1.5">
                     <Label className="text-xs">Loja / Emitente</Label>
                     <Select value={selectedStoreId} onValueChange={handleSelectStore}>
@@ -868,7 +2152,11 @@ export default function CounterReceipts() {
                       <SelectContent>
                         {templates.map((t) => (
                           <SelectItem key={t.id} value={t.id}>
-                            {t.kind === 'docx' ? `[WORD] ${t.name}` : t.name}
+                            {t.kind === 'pdf'
+                              ? `[PDF] ${t.name}`
+                              : t.kind === 'docx'
+                                ? `[WORD] ${t.name}`
+                                : t.name}
                           </SelectItem>
                         ))}
                       </SelectContent>
@@ -877,7 +2165,62 @@ export default function CounterReceipts() {
 
                   <div className="space-y-1.5">
                     <Label className="text-xs">Data de Emissão</Label>
-                    <Input value={issueDate} onChange={(e) => setIssueDate(e.target.value)} placeholder="DD/MM/AAAA" />
+                    <Input
+                      value={issueDate}
+                      onChange={(e) => setIssueDate(formatDateBrInput(e.target.value))}
+                      placeholder="DD/MM/AAAA"
+                      maxLength={10}
+                      className="font-mono"
+                    />
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <Label className="text-xs">Horário de Emissão</Label>
+                    <Input
+                      value={issueTime}
+                      onChange={(e) => setIssueTime(formatTimeBrInput(e.target.value))}
+                      placeholder="HH:MM:SS"
+                      maxLength={8}
+                      className="font-mono"
+                    />
+                  </div>
+
+                  <div className="space-y-1.5 sm:col-span-2 lg:col-span-4">
+                    <Label className="text-xs">
+                      Nº NF Sequencial (9 dígitos — {'{{numero}}'}) • avança automaticamente a cada emissão/impressão
+                    </Label>
+                    <div className="flex items-center gap-1.5">
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="h-9 px-2.5 font-mono text-xs"
+                        onClick={() => setSequence((s) => Math.max(1, s - 1))}
+                        title="Voltar 1 número"
+                      >
+                        -1
+                      </Button>
+                      <Input
+                        type="text"
+                        inputMode="numeric"
+                        value={currentSerialNumber9}
+                        onChange={(e) => handleManualSerialNumber9Change(e.target.value)}
+                        placeholder="000.000.012"
+                        maxLength={11}
+                        className="font-mono font-bold tracking-wider text-center"
+                        title="Número sequencial de 9 dígitos (ex: 000.000.012)"
+                      />
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="h-9 px-2.5 font-mono text-xs"
+                        onClick={() => setSequence((s) => s + 1)}
+                        title="Avançar 1 número"
+                      >
+                        +1
+                      </Button>
+                    </div>
                   </div>
                 </div>
 
@@ -899,16 +2242,20 @@ export default function CounterReceipts() {
                       <Label className="text-xs">CPF / CNPJ</Label>
                       <Input
                         value={customerDocument}
-                        onChange={(e) => setCustomerDocument(e.target.value)}
+                        onChange={(e) => setCustomerDocument(formatCpfCnpj(e.target.value))}
                         placeholder="000.000.000-00"
+                        maxLength={18}
+                        className="font-mono"
                       />
                     </div>
                     <div className="space-y-1.5">
                       <Label className="text-xs">Telefone / WhatsApp</Label>
                       <Input
                         value={customerPhone}
-                        onChange={(e) => setCustomerPhone(e.target.value)}
+                        onChange={(e) => setCustomerPhone(formatPhoneBr(e.target.value))}
                         placeholder="(38) 99999-0000"
+                        maxLength={15}
+                        className="font-mono"
                       />
                     </div>
                     <div className="space-y-1.5 sm:col-span-2">
@@ -928,11 +2275,18 @@ export default function CounterReceipts() {
                       />
                     </div>
                     <div className="space-y-1.5">
-                      <Label className="text-xs">CEP</Label>
+                      <Label className="text-xs flex items-center justify-between">
+                        <span>CEP</span>
+                        {isLookingUpCep && (
+                          <span className="text-[10px] text-primary font-normal">Buscando...</span>
+                        )}
+                      </Label>
                       <Input
                         value={customerCep}
-                        onChange={(e) => setCustomerCep(e.target.value)}
+                        onChange={(e) => handleCustomerCepChange(e.target.value)}
                         placeholder="39400-000"
+                        maxLength={9}
+                        className="font-mono"
                       />
                     </div>
                     <div className="space-y-1.5">
@@ -952,11 +2306,124 @@ export default function CounterReceipts() {
 
                 {/* Dados do Item / Pagamento */}
                 <div className="space-y-3 pt-2 border-t">
-                  <p className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-                    2. Item / Veículo e Pagamento
-                  </p>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                      2. Item / Veículo e Pagamento
+                    </p>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className="h-7 px-2 text-[11px] gap-1"
+                        onClick={handlePrepareNewCatalogItem}
+                        title="Limpar campos e gerar próximo código de 3 dígitos"
+                      >
+                        <Plus className="w-3 h-3" />
+                        Novo Item
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        className="h-7 px-2.5 text-[11px] gap-1 bg-emerald-600 hover:bg-emerald-700 text-white"
+                        onClick={handleSaveCurrentItemToCatalog}
+                        title="Salvar ou atualizar este item no cadastro rápido"
+                      >
+                        <CheckCircle2 className="w-3 h-3" />
+                        Salvar Item
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant={showCatalogManager ? 'secondary' : 'ghost'}
+                        className="h-7 px-2 text-[11px]"
+                        onClick={() => setShowCatalogManager((v) => !v)}
+                      >
+                        Cadastrados ({catalogItems.length})
+                      </Button>
+                    </div>
+                  </div>
+
+                  {/* Seletor rápido de item cadastrado */}
+                  <div className="rounded-lg border bg-muted/25 p-2.5 space-y-2">
+                    <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+                      <Label className="text-[11px] font-semibold text-muted-foreground whitespace-nowrap">
+                        Selecionar Item Cadastrado:
+                      </Label>
+                      <Select value={selectedCatalogId} onValueChange={handleSelectCatalogItem}>
+                        <SelectTrigger className="h-8 text-xs bg-background flex-1">
+                          <SelectValue placeholder="Escolha um produto/moto salvo para preencher tudo automaticamente..." />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {catalogItems.map((item) => (
+                            <SelectItem key={item.id} value={item.id} className="text-xs">
+                              <span className="font-mono font-bold mr-1.5">[{item.code}]</span>
+                              {item.description}
+                              {item.color ? ` (${item.color})` : ''} — R$ {formatBRL(item.unitValue)}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+
+                    {showCatalogManager && (
+                      <div className="space-y-1.5 pt-2 border-t max-h-48 overflow-y-auto">
+                        {catalogItems.length === 0 ? (
+                          <p className="text-[11px] text-muted-foreground italic text-center py-2">
+                            Nenhum item cadastrado ainda. Preencha os dados abaixo e clique em "Salvar Item".
+                          </p>
+                        ) : (
+                          catalogItems.map((item) => (
+                            <div
+                              key={item.id}
+                              className={`flex items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-xs transition-colors ${
+                                selectedCatalogId === item.id
+                                  ? 'border-primary bg-primary/5'
+                                  : 'bg-background hover:bg-muted/40'
+                              }`}
+                            >
+                              <button
+                                type="button"
+                                onClick={() => handleSelectCatalogItem(item.id)}
+                                className="flex-1 text-left min-w-0"
+                              >
+                                <div className="font-semibold text-foreground truncate">
+                                  <span className="font-mono text-primary mr-1.5">{item.code}</span>
+                                  {item.description}
+                                </div>
+                                <div className="text-[10px] text-muted-foreground">
+                                  {item.color ? `Cor: ${item.color} • ` : ''}
+                                  R$ {formatBRL(item.unitValue)} • IBPT {item.ibptFederalPct}% / {item.ibptStatePct}%
+                                </div>
+                              </button>
+                              <Button
+                                type="button"
+                                size="icon"
+                                variant="ghost"
+                                className="h-6 w-6 text-destructive hover:text-destructive shrink-0"
+                                onClick={() => handleDeleteCatalogItem(item.id)}
+                                title="Excluir item do cadastro"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </Button>
+                            </div>
+                          ))
+                        )}
+                      </div>
+                    )}
+                  </div>
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                    <div className="space-y-1.5 sm:col-span-3">
+                    <div className="space-y-1.5">
+                      <Label className="text-xs">Código Produto (3 dígitos)</Label>
+                      <Input
+                        value={productCode}
+                        maxLength={3}
+                        onChange={(e) => setProductCode(e.target.value.replace(/[^0-9a-zA-Z]/g, '').slice(0, 3))}
+                        placeholder="000"
+                        className="font-mono"
+                      />
+                    </div>
+                    <div className="space-y-1.5 sm:col-span-2">
                       <Label className="text-xs">Descrição do Produto / Moto</Label>
                       <Input
                         value={productDescription}
@@ -998,6 +2465,38 @@ export default function CounterReceipts() {
                       <Label className="text-xs">Valor Total</Label>
                       <Input readOnly value={`R$ ${formatBRL(totalValue)}`} className="font-semibold bg-muted/50" />
                     </div>
+                    <div className="space-y-1.5">
+                      <Label className="text-xs">IBPT Federal (%)</Label>
+                      <Input
+                        type="number"
+                        step="0.01"
+                        min={0}
+                        max={100}
+                        value={ibptFederalPct}
+                        onChange={(e) => setIbptFederalPct(Math.max(0, Number(e.target.value) || 0))}
+                        className="font-mono"
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <Label className="text-xs">IBPT Estadual (%)</Label>
+                      <Input
+                        type="number"
+                        step="0.01"
+                        min={0}
+                        max={100}
+                        value={ibptStatePct}
+                        onChange={(e) => setIbptStatePct(Math.max(0, Number(e.target.value) || 0))}
+                        className="font-mono"
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <Label className="text-xs">Tributos Aprox. (IBPT)</Label>
+                      <Input
+                        readOnly
+                        value={`R$ ${formatBRL(totalValue * ((ibptFederalPct + ibptStatePct) / 100))} (${formatBRL(ibptFederalPct + ibptStatePct)}%)`}
+                        className="text-xs font-mono bg-muted/50"
+                      />
+                    </div>
                     <div className="space-y-1.5 sm:col-span-3">
                       <Label className="text-xs">Forma de Pagamento</Label>
                       <Input value={paymentMethod} onChange={(e) => setPaymentMethod(e.target.value)} />
@@ -1009,12 +2508,12 @@ export default function CounterReceipts() {
                   </div>
                 </div>
 
-                {/* Campos personalizados extras encontrados no .docx */}
+                {/* Campos personalizados extras encontrados no .docx ou .pdf */}
                 {extraDocxTokens.length > 0 && (
                   <div className="space-y-3 pt-2 border-t">
                     <p className="text-xs font-semibold uppercase tracking-wider text-primary flex items-center gap-1.5">
                       <Sparkles className="w-3.5 h-3.5" />
-                      3. Campos Personalizados do seu Modelo Word
+                      3. Campos Personalizados do seu Modelo {isActivePdf ? 'PDF' : 'Word'}
                     </p>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                       {extraDocxTokens.map((token) => (
@@ -1037,6 +2536,12 @@ export default function CounterReceipts() {
                 )}
 
                 <div className="flex flex-wrap items-center justify-end gap-2 pt-2">
+                  {isActivePdf && (
+                    <Button variant="outline" onClick={handlePrintPdfPreview} className="gap-2">
+                      <Printer className="w-4 h-4" />
+                      Imprimir PDF
+                    </Button>
+                  )}
                   {isActiveDocx && (
                     <Button variant="outline" onClick={handlePrintDocxPreview} className="gap-2">
                       <Printer className="w-4 h-4" />
@@ -1045,9 +2550,11 @@ export default function CounterReceipts() {
                   )}
                   <Button onClick={handleGenerateOutput} className="gap-2">
                     <Download className="w-4 h-4" />
-                    {isActiveDocx
-                      ? `Baixar Word Preenchido (.docx)`
-                      : `Gerar e Baixar PDF (${currentReceiptNumber})`}
+                    {isActivePdf
+                      ? `Baixar PDF Preenchido (${currentReceiptNumber})`
+                      : isActiveDocx
+                        ? `Baixar Word Preenchido (.docx)`
+                        : `Gerar e Baixar PDF (${currentReceiptNumber})`}
                   </Button>
                 </div>
               </CardContent>
@@ -1059,14 +2566,25 @@ export default function CounterReceipts() {
                 <div className="flex items-center justify-between gap-2">
                   <div>
                     <CardTitle className="text-base">
-                      {isActiveDocx ? 'Prévia Fiel do Modelo Word (.docx)' : 'Prévia do Documento'}
+                      {isActivePdf
+                        ? 'Prévia Fiel do PDF Direto (.pdf)'
+                        : isActiveDocx
+                          ? 'Prévia Fiel do Modelo Word (.docx)'
+                          : 'Prévia do Documento'}
                     </CardTitle>
                     <CardDescription>
-                      {isActiveDocx
-                        ? 'Visualização real do seu arquivo Word mantendo tabelas, logos, fontes e bordas.'
-                        : 'Visualização em tempo real do texto preenchido antes de exportar o PDF.'}
+                      {isActivePdf
+                        ? 'Renderização nativa do PDF original preenchido — 100% das linhas, bordas e layout intactos.'
+                        : isActiveDocx
+                          ? 'Visualização real do seu arquivo Word mantendo tabelas, logos, fontes e bordas.'
+                          : 'Visualização em tempo real do texto preenchido antes de exportar o PDF.'}
                     </CardDescription>
                   </div>
+                  {isActivePdf && (
+                    <Badge className="bg-emerald-600 text-white hover:bg-emerald-600 text-[10px]">
+                      PDF DIRETO
+                    </Badge>
+                  )}
                   {isActiveDocx && (
                     <Badge className="bg-blue-600 text-white hover:bg-blue-600 text-[10px]">
                       WORD .DOCX
@@ -1075,7 +2593,14 @@ export default function CounterReceipts() {
                 </div>
               </CardHeader>
               <CardContent className="flex-1 flex flex-col gap-3">
-                {isActiveDocx ? (
+                {isActivePdf ? (
+                  <PdfLivePreviewFrame
+                    blob={emitPdfBlob}
+                    loading={isRenderingPdf}
+                    emptyMessage="Arquivo PDF não encontrado neste navegador. Reimporte o arquivo .pdf na aba Modelos."
+                    heightClassName="h-[700px]"
+                  />
+                ) : isActiveDocx ? (
                   <DocxLivePreviewFrame
                     blob={emitDocxBlob}
                     loading={isRenderingDocx}
@@ -1138,7 +2663,15 @@ export default function CounterReceipts() {
               <CardHeader className="pb-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <CardTitle className="text-base">Seus Modelos</CardTitle>
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Button
+                      size="sm"
+                      className="gap-1 h-8 text-xs bg-emerald-600 hover:bg-emerald-700 text-white"
+                      onClick={() => pdfUploadInputRef.current?.click()}
+                    >
+                      <Upload className="w-3.5 h-3.5" />
+                      PDF
+                    </Button>
                     <Button
                       size="sm"
                       variant="outline"
@@ -1146,16 +2679,16 @@ export default function CounterReceipts() {
                       className="gap-1 h-8 text-xs"
                     >
                       <Upload className="w-3.5 h-3.5" />
-                      Word (.docx)
+                      Word
                     </Button>
-                    <Button size="sm" onClick={handleCreateTemplate} className="gap-1 h-8 text-xs">
+                    <Button size="sm" variant="secondary" onClick={handleCreateTemplate} className="gap-1 h-8 text-xs">
                       <Plus className="w-3.5 h-3.5" />
                       Texto
                     </Button>
                   </div>
                 </div>
                 <CardDescription>
-                  Importe arquivos prontos em Word (.docx) mantendo toda a formatação, ou crie modelos de texto.
+                  Importe arquivos PDF prontos (100% fiel, sem conversão), Word (.docx) ou crie modelos de texto.
                 </CardDescription>
               </CardHeader>
               <CardContent className="space-y-2">
@@ -1175,6 +2708,11 @@ export default function CounterReceipts() {
                         <div className="min-w-0 space-y-0.5">
                           <div className="flex items-center gap-1.5">
                             <p className="font-medium text-sm truncate">{tpl.name}</p>
+                            {tpl.kind === 'pdf' && (
+                              <Badge className="bg-emerald-600 text-white hover:bg-emerald-600 text-[9px] px-1.5 py-0 h-4 shrink-0">
+                                PDF
+                              </Badge>
+                            )}
                             {tpl.kind === 'docx' && (
                               <Badge className="bg-blue-600 text-white hover:bg-blue-600 text-[9px] px-1.5 py-0 h-4 shrink-0">
                                 DOCX
@@ -1230,12 +2768,18 @@ export default function CounterReceipts() {
             <Card className="lg:col-span-8">
               <CardHeader className="pb-3">
                 <CardTitle className="text-base">
-                  {editingTemplate?.kind === 'docx' ? 'Configuração do Modelo Word (.docx)' : 'Editor de Modelo de Texto'}
+                  {editingTemplate?.kind === 'pdf'
+                    ? 'Editor Visual de PDF Direto (Sem Conversão)'
+                    : editingTemplate?.kind === 'docx'
+                      ? 'Configuração do Modelo Word (.docx)'
+                      : 'Editor de Modelo de Texto'}
                 </CardTitle>
                 <CardDescription>
-                  {editingTemplate?.kind === 'docx'
-                    ? 'Seu arquivo Word é mantido intacto (fontes, tabelas, logos e margens). Use as variáveis {{...}} dentro do Word para preenchimento automático.'
-                    : 'Clique em qualquer variável abaixo para inseri-la no texto. As alterações são salvas automaticamente.'}
+                  {editingTemplate?.kind === 'pdf'
+                    ? 'Seu PDF original é mantido 100% intacto (todas as linhas, bordas e logos). Clique em uma variável e clique sobre o PDF para posicionar campos, ou ative "Cobrir texto original" para substituir qualquer trecho.'
+                    : editingTemplate?.kind === 'docx'
+                      ? 'Seu arquivo Word é mantido intacto (fontes, tabelas, logos e margens). Use as variáveis {{...}} dentro do Word para preenchimento automático.'
+                      : 'Clique em qualquer variável abaixo para inseri-la no texto. As alterações são salvas automaticamente.'}
                 </CardDescription>
               </CardHeader>
               <CardContent className="space-y-4">
@@ -1258,7 +2802,1259 @@ export default function CounterReceipts() {
                       </div>
                     </div>
 
-                    {editingTemplate.kind === 'docx' ? (
+                    {editingTemplate.kind === 'pdf' ? (
+                      (() => {
+                        const pdfOverlays = editingTemplate.pdfOverlays || [];
+                        const selectedOverlay = pdfOverlays.find((o) => o.id === selectedPdfOverlayId) || null;
+                        return (
+                          <div className="space-y-4">
+                            <div className="rounded-lg border bg-emerald-500/5 border-emerald-500/30 p-4 flex flex-wrap items-center justify-between gap-3">
+                              <div className="space-y-0.5">
+                                <p className="text-sm font-semibold flex items-center gap-2">
+                                  <FileText className="w-4 h-4 text-emerald-600" />
+                                  {editingTemplate.pdfFileName || `${editingTemplate.name}.pdf`}
+                                </p>
+                                <p className="text-xs text-muted-foreground">
+                                  Tamanho: {formatFileSize(editingTemplate.pdfFileSize)} • {editingTemplate.pdfPageCount || 1} página(s) • 100% fiel sem conversão
+                                  {editingTemplate.pdfAcroFields && editingTemplate.pdfAcroFields.length > 0
+                                    ? ` • ${editingTemplate.pdfAcroFields.length} campo(s) AcroForm`
+                                    : ''}
+                                </p>
+                              </div>
+                              <div className="flex flex-wrap items-center gap-2">
+                                <Button
+                                  size="sm"
+                                  className="gap-1.5 text-xs bg-emerald-600 hover:bg-emerald-700 text-white"
+                                  onClick={handleSavePdfCalibration}
+                                >
+                                  <CheckCircle2 className="w-3.5 h-3.5" />
+                                  Salvar Ajustes
+                                </Button>
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  className="gap-1.5 text-xs"
+                                  onClick={() => handleExportPdfLayout(editingTemplate)}
+                                  title="Exportar posições, tamanhos e formatação dos campos em .json"
+                                >
+                                  <Download className="w-3.5 h-3.5" />
+                                  Exportar Layout
+                                </Button>
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  className="gap-1.5 text-xs"
+                                  onClick={() => pdfLayoutImportInputRef.current?.click()}
+                                  title="Restaurar layout salvo (.json)"
+                                >
+                                  <Upload className="w-3.5 h-3.5" />
+                                  Importar Layout
+                                </Button>
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  className="gap-1.5 text-xs"
+                                  onClick={() => handleReprocessPdfFields(editingTemplate)}
+                                >
+                                  <RotateCcw className="w-3.5 h-3.5" />
+                                  Reprocessar Campos
+                                </Button>
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  className="gap-1.5 text-xs"
+                                  onClick={() => handleDownloadOriginalPdf(editingTemplate)}
+                                >
+                                  <Download className="w-3.5 h-3.5" />
+                                  Baixar Original
+                                </Button>
+                                <Button
+                                  size="sm"
+                                  variant="secondary"
+                                  className="gap-1.5 text-xs"
+                                  onClick={() => pdfReplaceInputRef.current?.click()}
+                                >
+                                  <Upload className="w-3.5 h-3.5" />
+                                  Substituir .pdf
+                                </Button>
+                              </div>
+                            </div>
+
+                            {/* Controle rápido de Fonte, Peso, Alinhamento Vertical e Linha do Produto */}
+                            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 rounded-lg border bg-muted/30 p-3">
+                              <div className="space-y-1">
+                                <Label className="text-xs">Fonte dos textos</Label>
+                                <Select
+                                  value={editingTemplate.pdfFontFamily || 'serif'}
+                                  onValueChange={(v) =>
+                                    handleUpdateEditingTemplate({
+                                      pdfFontFamily: v as 'auto' | 'sans' | 'serif' | 'mono',
+                                    })
+                                  }
+                                >
+                                  <SelectTrigger className="h-8 text-xs">
+                                    <SelectValue />
+                                  </SelectTrigger>
+                                  <SelectContent>
+                                    <SelectItem value="serif">Times New Roman (Serifada)</SelectItem>
+                                    <SelectItem value="sans">Arial / Helvetica (Sem serifa)</SelectItem>
+                                    <SelectItem value="mono">Courier (Monoespaçada)</SelectItem>
+                                    <SelectItem value="auto">Automática (por bloco)</SelectItem>
+                                  </SelectContent>
+                                </Select>
+                              </div>
+                              <div className="space-y-1">
+                                <Label className="text-xs">Peso padrão dos textos</Label>
+                                <Select
+                                  value={editingTemplate.pdfFontWeight || 'normal'}
+                                  onValueChange={(v) =>
+                                    handleUpdateEditingTemplate({
+                                      pdfFontWeight: v as 'auto' | 'normal' | 'bold',
+                                    })
+                                  }
+                                >
+                                  <SelectTrigger className="h-8 text-xs">
+                                    <SelectValue />
+                                  </SelectTrigger>
+                                  <SelectContent>
+                                    <SelectItem value="normal">Normal (recomendado — ative Negrito só onde quiser)</SelectItem>
+                                    <SelectItem value="bold">Negrito (Bold) em todos</SelectItem>
+                                    <SelectItem value="auto">Automático (por bloco)</SelectItem>
+                                  </SelectContent>
+                                </Select>
+                              </div>
+                              <div className="space-y-1">
+                                <Label className="text-xs">
+                                  Ajuste vertical ({(editingTemplate.pdfVerticalOffsetPt ?? 0) >= 0 ? '+' : ''}
+                                  {editingTemplate.pdfVerticalOffsetPt ?? 0} pt)
+                                </Label>
+                                <div className="flex items-center gap-1.5">
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    variant="outline"
+                                    className="h-8 px-2.5 text-xs"
+                                    onClick={() =>
+                                      handleUpdateEditingTemplate({
+                                        pdfVerticalOffsetPt: Number(((editingTemplate.pdfVerticalOffsetPt ?? 0) - 0.5).toFixed(1)),
+                                      })
+                                    }
+                                  >
+                                    -0.5
+                                  </Button>
+                                  <Input
+                                    type="number"
+                                    step="0.5"
+                                    value={editingTemplate.pdfVerticalOffsetPt ?? 0}
+                                    onChange={(e) =>
+                                      handleUpdateEditingTemplate({
+                                        pdfVerticalOffsetPt: Number(e.target.value) || 0,
+                                      })
+                                    }
+                                    className="h-8 text-xs text-center font-mono"
+                                  />
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    variant="outline"
+                                    className="h-8 px-2.5 text-xs"
+                                    onClick={() =>
+                                      handleUpdateEditingTemplate({
+                                        pdfVerticalOffsetPt: Number(((editingTemplate.pdfVerticalOffsetPt ?? 0) + 0.5).toFixed(1)),
+                                      })
+                                    }
+                                  >
+                                    +0.5
+                                  </Button>
+                                </div>
+                              </div>
+                              <div className="space-y-1">
+                                <Label className="text-xs">
+                                  Linha tracejada produto ({(editingTemplate.pdfProductLineOffsetPt ?? 0) >= 0 ? '+' : ''}
+                                  {editingTemplate.pdfProductLineOffsetPt ?? 0} pt)
+                                </Label>
+                                <div className="flex items-center gap-1.5">
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    variant="outline"
+                                    className="h-8 px-2 text-xs"
+                                    title="Descer linha tracejada (aumentar altura da linha do produto)"
+                                    onClick={() =>
+                                      handleUpdateEditingTemplate({
+                                        pdfProductLineOffsetPt: Number(((editingTemplate.pdfProductLineOffsetPt ?? 0) - 2).toFixed(1)),
+                                      })
+                                    }
+                                  >
+                                    ↓ -2
+                                  </Button>
+                                  <Input
+                                    type="number"
+                                    step="1"
+                                    value={editingTemplate.pdfProductLineOffsetPt ?? 0}
+                                    onChange={(e) =>
+                                      handleUpdateEditingTemplate({
+                                        pdfProductLineOffsetPt: Number(e.target.value) || 0,
+                                      })
+                                    }
+                                    className="h-8 text-xs text-center font-mono"
+                                  />
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    variant="outline"
+                                    className="h-8 px-2 text-xs"
+                                    title="Subir linha tracejada (diminuir altura da linha do produto)"
+                                    onClick={() =>
+                                      handleUpdateEditingTemplate({
+                                        pdfProductLineOffsetPt: Number(((editingTemplate.pdfProductLineOffsetPt ?? 0) + 2).toFixed(1)),
+                                      })
+                                    }
+                                  >
+                                    ↑ +2
+                                  </Button>
+                                </div>
+                              </div>
+                            </div>
+
+                            {editingTemplate.detectedVariables && editingTemplate.detectedVariables.length > 0 && (
+                              <div className="space-y-1.5">
+                                <Label className="text-xs">
+                                  Identificadores {'{{...}}'} detectados automaticamente no PDF (substituídos na emissão)
+                                </Label>
+                                <div className="flex flex-wrap gap-1.5">
+                                  {editingTemplate.detectedVariables.map((v) => (
+                                    <Badge key={v} className="bg-emerald-600/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30 font-mono text-[11px] hover:bg-emerald-600/20">
+                                      {v}
+                                    </Badge>
+                                  ))}
+                                </div>
+                              </div>
+                            )}
+
+                            {editingTemplate.pdfAcroFields && editingTemplate.pdfAcroFields.length > 0 && (
+                              <div className="space-y-1.5">
+                                <Label className="text-xs">Campos AcroForm detectados automaticamente no PDF</Label>
+                                <div className="flex flex-wrap gap-1.5">
+                                  {editingTemplate.pdfAcroFields.map((f) => (
+                                    <Badge key={f} variant="secondary" className="font-mono text-[11px]">
+                                      {f}
+                                    </Badge>
+                                  ))}
+                                </div>
+                              </div>
+                            )}
+
+                            <div className="space-y-1.5">
+                              <Label className="text-xs">
+                                {pdfEditorMode === 'blocks'
+                                  ? 'Variáveis padrão (clique em um bloco de texto do PDF abaixo e depois clique na variável para inserir ao vivo)'
+                                  : 'Variáveis rápidas (clique na variável e depois clique no local exato do PDF para posicionar)'}
+                              </Label>
+                              <div className="flex flex-wrap gap-1.5">
+                                {COUNTER_RECEIPT_VARIABLES.map((v) => {
+                                  const isPending = pdfEditorMode === 'overlays' && pdfInsertMode && pendingPdfInsertText === v.token;
+                                  return (
+                                    <Button
+                                      key={v.token}
+                                      type="button"
+                                      variant={isPending ? 'default' : 'outline'}
+                                      size="sm"
+                                      className="h-7 text-[11px] font-mono px-2"
+                                      onClick={() => handleInsertVariable(v.token)}
+                                      title={`Inserir ${v.token}`}
+                                    >
+                                      {pdfEditorMode === 'blocks' ? v.token : v.label}
+                                    </Button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+
+                            {editorPdfMissing ? (
+                              <div className="rounded-lg border border-destructive/40 bg-destructive/5 p-4 text-xs text-destructive flex flex-wrap items-center justify-between gap-2">
+                                <span>Arquivo PDF não encontrado neste navegador. Clique em Substituir .pdf para recarregar.</span>
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  onClick={() => pdfReplaceInputRef.current?.click()}
+                                  className="gap-1.5 text-xs"
+                                >
+                                  <Upload className="w-3.5 h-3.5" />
+                                  Reimportar .pdf
+                                </Button>
+                              </div>
+                            ) : (
+                              <div className="space-y-3 pt-1">
+                                {/* Alternador entre Edição de Textos do PDF, Campos Livres e Largura das Células */}
+                                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-muted/40 p-1.5">
+                                  <div className="inline-flex flex-wrap items-center gap-1">
+                                    <Button
+                                      type="button"
+                                      size="sm"
+                                      variant={pdfEditorMode === 'blocks' ? 'default' : 'ghost'}
+                                      className="h-7 text-xs gap-1.5"
+                                      onClick={() => {
+                                        setPdfEditorMode('blocks');
+                                        setPdfInsertMode(false);
+                                      }}
+                                    >
+                                      <Edit3 className="w-3.5 h-3.5" />
+                                      Editar Textos ({pdfBlocks.length})
+                                    </Button>
+                                    <Button
+                                      type="button"
+                                      size="sm"
+                                      variant={pdfEditorMode === 'overlays' ? 'default' : 'ghost'}
+                                      className="h-7 text-xs gap-1.5"
+                                      onClick={() => setPdfEditorMode('overlays')}
+                                    >
+                                      <MousePointerClick className="w-3.5 h-3.5" />
+                                      Posicionar Campos ({pdfOverlays.length})
+                                    </Button>
+                                    <Button
+                                      type="button"
+                                      size="sm"
+                                      variant={pdfEditorMode === 'cells' ? 'default' : 'ghost'}
+                                      className={`h-7 text-xs gap-1.5 ${
+                                        pdfEditorMode === 'cells'
+                                          ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                                          : 'text-emerald-700 dark:text-emerald-400 hover:bg-emerald-500/10'
+                                      }`}
+                                      disabled={isDetectingCells}
+                                      onClick={() => void handleDetectRecipientCells(false)}
+                                    >
+                                      <LayoutGrid className="w-3.5 h-3.5" />
+                                      {isDetectingCells ? 'Detectando...' : 'Tamanhos das Células'}
+                                    </Button>
+                                  </div>
+                                  {pdfOverlays.length > 0 && pdfEditorMode !== 'cells' && (
+                                    <Badge variant="secondary" className="text-[10px]">
+                                      {pdfOverlays.length} alteração(ões) ativa(s) no PDF
+                                    </Badge>
+                                  )}
+                                </div>
+
+                                <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
+                                  {/* Painel esquerdo: Textos, Tamanhos das Células OU Inspetor de Campos */}
+                                  {pdfEditorMode === 'cells' ? (
+                                    <div className="xl:col-span-5 space-y-3">
+                                      <div className="flex items-center justify-between gap-2">
+                                        <Label className="text-xs font-semibold flex items-center gap-1.5">
+                                          <LayoutGrid className="w-3.5 h-3.5 text-emerald-600" />
+                                          Largura das Células (Destinatário)
+                                        </Label>
+                                        <div className="flex items-center gap-1">
+                                          <Button
+                                            type="button"
+                                            size="sm"
+                                            variant="outline"
+                                            className="h-6 px-2 text-[11px]"
+                                            disabled={isDetectingCells}
+                                            onClick={() => void handleDetectRecipientCells(true)}
+                                            title="Re-detectar células do PDF original"
+                                          >
+                                            Redetectar
+                                          </Button>
+                                          {editingTemplate.pdfRecipientGrid?.origCells?.length ? (
+                                            <Button
+                                              type="button"
+                                              size="sm"
+                                              variant="ghost"
+                                              className="h-6 px-2 text-[11px] gap-1 text-muted-foreground hover:text-foreground"
+                                              onClick={() => void handleResetRecipientCells()}
+                                              title="Restaurar larguras originais do PDF"
+                                            >
+                                              <RotateCcw className="w-3 h-3" />
+                                              Resetar
+                                            </Button>
+                                          ) : null}
+                                        </div>
+                                      </div>
+
+                                      {!editingTemplate.pdfRecipientGrid?.origCells?.length ? (
+                                        <div className="rounded-lg border border-dashed p-4 text-center space-y-2 text-xs text-muted-foreground">
+                                          <p>Clique abaixo para detectar automaticamente as células do bloco Destinatário deste PDF.</p>
+                                          <Button
+                                            type="button"
+                                            size="sm"
+                                            className="h-8 text-xs gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white"
+                                            disabled={isDetectingCells}
+                                            onClick={() => void handleDetectRecipientCells(true)}
+                                          >
+                                            <LayoutGrid className="w-3.5 h-3.5" />
+                                            {isDetectingCells ? 'Detectando...' : 'Detectar Células'}
+                                          </Button>
+                                        </div>
+                                      ) : (() => {
+                                        const grid = editingTemplate.pdfRecipientGrid;
+                                        const activeCell =
+                                          grid.origCells.find((c) => c.id === selectedCellId) || grid.origCells[0] || null;
+                                        const activeRowPcts = activeCell ? grid.rowColPcts[activeCell.rowIndex] || [] : [];
+                                        const activePct = activeCell ? activeRowPcts[activeCell.colIndex] ?? 20 : 20;
+                                        const activeOrigPct = activeCell ? activeCell.widthPct : 20;
+                                        const activeDeltaPct = Number((activePct - activeOrigPct).toFixed(1));
+                                        const activeLabel = activeCell
+                                          ? grid.cellLabels?.[activeCell.rowIndex]?.[activeCell.colIndex] ?? activeCell.label ?? ''
+                                          : '';
+                                        const activeNeighborIdx = activeCell
+                                          ? activeCell.colIndex < activeRowPcts.length - 1
+                                            ? activeCell.colIndex + 1
+                                            : activeCell.colIndex - 1
+                                          : 0;
+                                        const activeMaxPct = activeCell
+                                          ? Math.max(
+                                              6,
+                                              Math.min(
+                                                92,
+                                                Number((activePct + (activeRowPcts[activeNeighborIdx] || 0) - 4).toFixed(1))
+                                              )
+                                            )
+                                          : 90;
+                                        const minDelta = Number((4 - activeOrigPct).toFixed(1));
+                                        const maxDelta = Number((activeMaxPct - activeOrigPct).toFixed(1));
+
+                                        return (
+                                          <div className="space-y-3">
+                                            <p className="text-[11px] text-muted-foreground">
+                                              Selecione a célula abaixo ou <strong>clique direto na folha do PDF ao lado</strong>. Arraste a borda direita ou use o controle para mudar apenas a largura (%).
+                                            </p>
+
+                                            {/* Mini-mapa clicável das 3 linhas */}
+                                            <div className="space-y-1.5">
+                                              {grid.rowHeightsPt.map((_rowH, rIdx) => {
+                                                const rowPcts = grid.rowColPcts[rIdx] || [];
+                                                const rowCells = grid.origCells.filter((c) => c.rowIndex === rIdx);
+                                                return (
+                                                  <div key={`tab-row-map-${rIdx}`} className="space-y-0.5">
+                                                    <span className="text-[10px] font-semibold text-muted-foreground">
+                                                      Linha {rIdx + 1}
+                                                    </span>
+                                                    <div className="flex w-full h-8 rounded-md border border-border overflow-hidden bg-muted/20">
+                                                      {rowPcts.map((pct, cIdx) => {
+                                                        const cell = rowCells[cIdx];
+                                                        const cId = cell?.id || `r${rIdx}c${cIdx}`;
+                                                        const isSel = activeCell?.id === cId;
+                                                        return (
+                                                          <button
+                                                            key={cId}
+                                                            type="button"
+                                                            style={{ width: `${pct}%` }}
+                                                            onClick={() => setSelectedCellId(cId)}
+                                                            className={`h-full border-r last:border-r-0 border-border/80 px-1.5 flex items-center justify-between gap-1 truncate transition-colors text-left ${
+                                                              isSel
+                                                                ? 'bg-emerald-600 text-white font-bold'
+                                                                : 'bg-background hover:bg-emerald-500/10 text-foreground'
+                                                            }`}
+                                                            title={`Selecionar ${cell?.displayName || cId} (${pct.toFixed(1)}%)`}
+                                                          >
+                                                            <span className="truncate text-[10px]">
+                                                              {cell?.displayName || `C${cIdx + 1}`}
+                                                            </span>
+                                                            <span
+                                                              className={`font-mono text-[9.5px] shrink-0 ${
+                                                                isSel ? 'text-white/90' : 'text-primary'
+                                                              }`}
+                                                            >
+                                                              {(() => {
+                                                                const d = Number((pct - (cell?.widthPct ?? pct)).toFixed(1));
+                                                                return Math.abs(d) < 0.05 ? '0' : `${d > 0 ? '+' : ''}${d}%`;
+                                                              })()}
+                                                            </span>
+                                                          </button>
+                                                        );
+                                                      })}
+                                                    </div>
+                                                  </div>
+                                                );
+                                              })}
+                                            </div>
+
+                                            {/* Inspetor focado exclusivamente na largura da célula selecionada */}
+                                            {activeCell && (
+                                              <div className="rounded-lg border border-emerald-500/40 bg-emerald-500/5 p-3 space-y-3">
+                                                <div className="flex items-center justify-between gap-2">
+                                                  <span className="text-xs font-bold text-emerald-700 dark:text-emerald-400">
+                                                    {activeCell.displayName} (Linha {activeCell.rowIndex + 1})
+                                                  </span>
+                                                  <div className="flex items-center gap-1.5">
+                                                    <Badge className="bg-emerald-600 text-white hover:bg-emerald-600 font-mono text-[10px]">
+                                                      {Math.abs(activeDeltaPct) < 0.05
+                                                        ? '0 (Padrão)'
+                                                        : `${activeDeltaPct > 0 ? '+' : ''}${activeDeltaPct.toFixed(1)}%`}
+                                                    </Badge>
+                                                    {Math.abs(activeDeltaPct) >= 0.05 && (
+                                                      <Button
+                                                        type="button"
+                                                        size="sm"
+                                                        variant="ghost"
+                                                        className="h-5 px-1.5 text-[10px] text-muted-foreground hover:text-foreground"
+                                                        onClick={() =>
+                                                          handleUpdateCellWidthPct(
+                                                            activeCell.rowIndex,
+                                                            activeCell.colIndex,
+                                                            activeOrigPct
+                                                          )
+                                                        }
+                                                        title="Voltar para 0 (tamanho original do PDF)"
+                                                      >
+                                                        Zerar
+                                                      </Button>
+                                                    )}
+                                                  </div>
+                                                </div>
+
+                                                <div className="space-y-1.5">
+                                                  <Label className="text-[11px]">Ajuste de Largura (0 = padrão original do PDF)</Label>
+                                                  <div className="flex items-center gap-1.5">
+                                                    <Button
+                                                      type="button"
+                                                      size="sm"
+                                                      variant="outline"
+                                                      className="h-7 px-2 text-xs"
+                                                      onClick={() =>
+                                                        handleUpdateCellWidthPct(
+                                                          activeCell.rowIndex,
+                                                          activeCell.colIndex,
+                                                          activePct - 1
+                                                        )
+                                                      }
+                                                    >
+                                                      -1
+                                                    </Button>
+                                                    <input
+                                                      type="range"
+                                                      min={minDelta}
+                                                      max={maxDelta}
+                                                      step={0.5}
+                                                      value={activeDeltaPct}
+                                                      onChange={(e) =>
+                                                        handleUpdateCellWidthPct(
+                                                          activeCell.rowIndex,
+                                                          activeCell.colIndex,
+                                                          activeOrigPct + Number(e.target.value)
+                                                        )
+                                                      }
+                                                      className="flex-1 h-1.5 accent-emerald-600 cursor-pointer"
+                                                    />
+                                                    <Input
+                                                      type="number"
+                                                      step={0.5}
+                                                      min={minDelta}
+                                                      max={maxDelta}
+                                                      value={activeDeltaPct}
+                                                      onChange={(e) =>
+                                                        handleUpdateCellWidthPct(
+                                                          activeCell.rowIndex,
+                                                          activeCell.colIndex,
+                                                          activeOrigPct + (Number(e.target.value) || 0)
+                                                        )
+                                                      }
+                                                      className="h-7 w-16 text-xs font-mono text-center px-1"
+                                                    />
+                                                    <Button
+                                                      type="button"
+                                                      size="sm"
+                                                      variant="outline"
+                                                      className="h-7 px-2 text-xs"
+                                                      onClick={() =>
+                                                        handleUpdateCellWidthPct(
+                                                          activeCell.rowIndex,
+                                                          activeCell.colIndex,
+                                                          activePct + 1
+                                                        )
+                                                      }
+                                                    >
+                                                      +1
+                                                    </Button>
+                                                  </div>
+                                                </div>
+
+                                                <div className="space-y-1">
+                                                  <Label className="text-[11px]">Rótulo Impresso (Topo)</Label>
+                                                  <Input
+                                                    value={activeLabel}
+                                                    onChange={(e) =>
+                                                      handleUpdateCellLabel(
+                                                        activeCell.rowIndex,
+                                                        activeCell.colIndex,
+                                                        e.target.value
+                                                      )
+                                                    }
+                                                    placeholder="Ex: ENDEREÇO"
+                                                    className="h-7 text-xs"
+                                                  />
+                                                </div>
+                                              </div>
+                                            )}
+                                          </div>
+                                        );
+                                      })()}
+                                    </div>
+                                  ) : pdfEditorMode === 'blocks' ? (
+                                    <div className="xl:col-span-5 space-y-2">
+                                      <div className="flex items-center justify-between gap-2">
+                                        <Label className="text-xs font-semibold">
+                                          Textos e Células do PDF ({pdfBlocks.length})
+                                        </Label>
+                                        {focusedPdfBlockKey && (
+                                          <Badge variant="outline" className="text-[10px]">
+                                            Editando bloco
+                                          </Badge>
+                                        )}
+                                      </div>
+                                      <div className="relative">
+                                        <Search className="w-3.5 h-3.5 absolute left-2.5 top-2.5 text-muted-foreground" />
+                                        <Input
+                                          value={pdfBlockSearch}
+                                          onChange={(e) => setPdfBlockSearch(e.target.value)}
+                                          placeholder="Filtrar texto no PDF..."
+                                          className="pl-8 h-8 text-xs"
+                                        />
+                                      </div>
+                                      {pdfBlocks.length === 0 ? (
+                                        <div className="rounded-lg border border-dashed p-3 text-xs text-muted-foreground space-y-2">
+                                          <p>
+                                            Este PDF parece ser escaneado (imagem sem camada de texto selecionável). Use o modo <strong>Posicionar / Arrastar Campos</strong> para escrever em qualquer lugar da página.
+                                          </p>
+                                          <Button
+                                            type="button"
+                                            size="sm"
+                                            variant="outline"
+                                            className="text-xs h-7"
+                                            onClick={() => setPdfEditorMode('overlays')}
+                                          >
+                                            Abrir Posicionamento Visual
+                                          </Button>
+                                        </div>
+                                      ) : (
+                                        <div className="space-y-2 max-h-[560px] overflow-y-auto pr-1">
+                                          {pdfBlocks
+                                            .filter((b) => {
+                                              const q = pdfBlockSearch.trim().toLowerCase();
+                                              if (!q) return true;
+                                              const val = (pdfBlockEdits[b.blockKey] ?? b.text).toLowerCase();
+                                              return val.includes(q) || b.text.toLowerCase().includes(q);
+                                            })
+                                            .map((b, idx) => {
+                                              const val = pdfBlockEdits[b.blockKey] ?? b.text;
+                                              const isFocused = focusedPdfBlockKey === b.blockKey;
+                                              const isModified = val !== b.text;
+                                              const linkedOverlay = pdfOverlays.find((o) => o.sourceBlockKey === b.blockKey);
+                                              const isOverlayBold = linkedOverlay
+                                                ? linkedOverlay.bold ?? editingTemplate.pdfFontWeight === 'bold'
+                                                : false;
+                                              const isMultiline = val.length > 70;
+                                              return (
+                                                <div
+                                                  key={b.blockKey}
+                                                  className={`rounded-md border p-2 space-y-1 transition-colors ${
+                                                    isFocused
+                                                      ? 'border-primary bg-primary/5'
+                                                      : isModified
+                                                        ? 'border-emerald-500/50 bg-emerald-500/5'
+                                                        : 'border-border bg-background'
+                                                  }`}
+                                                >
+                                                  <div className="flex items-center justify-between gap-1 text-[10px] text-muted-foreground">
+                                                    <span>
+                                                      Bloco #{idx + 1} • Pág. {b.page}
+                                                    </span>
+                                                    <div className="flex items-center gap-1">
+                                                      {linkedOverlay && (
+                                                        <>
+                                                          <button
+                                                            type="button"
+                                                            onClick={() =>
+                                                              handleUpdatePdfOverlay(linkedOverlay.id, {
+                                                                bold: !isOverlayBold,
+                                                              })
+                                                            }
+                                                            className={`px-1.5 h-4 rounded text-[10px] font-bold border transition-colors ${
+                                                              isOverlayBold
+                                                                ? 'bg-primary text-primary-foreground border-primary'
+                                                                : 'bg-background text-muted-foreground border-border hover:bg-muted'
+                                                            }`}
+                                                            title={isOverlayBold ? 'Remover Negrito' : 'Ativar Negrito'}
+                                                          >
+                                                            B
+                                                          </button>
+                                                          <button
+                                                            type="button"
+                                                            onClick={() => {
+                                                              setSelectedPdfOverlayId(linkedOverlay.id);
+                                                              setPdfEditorMode('overlays');
+                                                            }}
+                                                            className="px-1.5 h-4 rounded text-[10px] border border-border bg-background text-foreground hover:bg-muted"
+                                                            title="Ajustar posição, tamanho e alinhamento deste campo no PDF"
+                                                          >
+                                                            Posição
+                                                          </button>
+                                                        </>
+                                                      )}
+                                                      {val.includes('{{') && (
+                                                        <Badge variant="secondary" className="text-[9px] h-4 px-1.5">
+                                                          Com variável
+                                                        </Badge>
+                                                      )}
+                                                      {isModified && (
+                                                        <button
+                                                          type="button"
+                                                          onClick={() => handleEditPdfBlock(b, b.text)}
+                                                          className="text-[10px] text-emerald-700 dark:text-emerald-400 hover:underline font-medium"
+                                                          title="Restaurar texto original do PDF"
+                                                        >
+                                                          Restaurar
+                                                        </button>
+                                                      )}
+                                                    </div>
+                                                  </div>
+                                                  {isMultiline ? (
+                                                    <Textarea
+                                                      rows={3}
+                                                      value={val}
+                                                      onFocus={() => setFocusedPdfBlockKey(b.blockKey)}
+                                                      onChange={(e) => handleEditPdfBlock(b, e.target.value)}
+                                                      className="text-xs leading-snug"
+                                                    />
+                                                  ) : (
+                                                    <Input
+                                                      value={val}
+                                                      onFocus={() => setFocusedPdfBlockKey(b.blockKey)}
+                                                      onChange={(e) => handleEditPdfBlock(b, e.target.value)}
+                                                      className="h-8 text-xs"
+                                                    />
+                                                  )}
+                                                </div>
+                                              );
+                                            })}
+                                        </div>
+                                      )}
+                                    </div>
+                                  ) : (
+                                    <div className="xl:col-span-5 space-y-3">
+                                      <div className="flex flex-wrap items-center gap-2">
+                                        <Button
+                                          type="button"
+                                          size="sm"
+                                          variant={pdfInsertMode ? 'default' : 'outline'}
+                                          className="gap-1.5 text-xs flex-1"
+                                          onClick={() => setPdfInsertMode((v) => !v)}
+                                        >
+                                          <MousePointerClick className="w-3.5 h-3.5" />
+                                          {pdfInsertMode ? 'Cancelar clique' : 'Posicionar no clique'}
+                                        </Button>
+                                        <Button
+                                          type="button"
+                                          size="sm"
+                                          variant="secondary"
+                                          className="gap-1.5 text-xs"
+                                          onClick={() => handleAddPdfOverlayAt(1, 0.12, 0.18, 'Texto personalizado')}
+                                        >
+                                          <Plus className="w-3.5 h-3.5" />
+                                          Caixa livre
+                                        </Button>
+                                      </div>
+
+                                      {selectedOverlay ? (
+                                        <div className="rounded-lg border border-primary/40 bg-primary/5 p-3 space-y-3">
+                                          <div className="flex items-center justify-between gap-2">
+                                            <span className="text-xs font-semibold text-primary">
+                                              Campo Selecionado (Pág. {selectedOverlay.page})
+                                            </span>
+                                            <div className="flex items-center gap-1">
+                                              <Button
+                                                type="button"
+                                                size="icon"
+                                                variant="ghost"
+                                                className="h-6 w-6"
+                                                title="Duplicar campo"
+                                                onClick={() => handleDuplicatePdfOverlay(selectedOverlay)}
+                                              >
+                                                <Copy className="w-3.5 h-3.5" />
+                                              </Button>
+                                              <Button
+                                                type="button"
+                                                size="icon"
+                                                variant="ghost"
+                                                className="h-6 w-6 text-destructive hover:text-destructive"
+                                                title="Remover campo"
+                                                onClick={() => handleDeletePdfOverlay(selectedOverlay.id)}
+                                              >
+                                                <Trash2 className="w-3.5 h-3.5" />
+                                              </Button>
+                                            </div>
+                                          </div>
+
+                                          <div className="space-y-1">
+                                            <Label className="text-[11px]">Texto ou Variável (ex: {'{{cliente_nome}}'})</Label>
+                                            <Textarea
+                                              rows={2}
+                                              value={selectedOverlay.text}
+                                              onChange={(e) =>
+                                                handleUpdatePdfOverlay(selectedOverlay.id, { text: e.target.value })
+                                              }
+                                              className="text-xs font-mono"
+                                            />
+                                          </div>
+
+                                          <div className="grid grid-cols-3 gap-2">
+                                            <div className="space-y-1">
+                                              <Label className="text-[11px]">Tamanho (pt)</Label>
+                                              <Input
+                                                type="number"
+                                                step="0.5"
+                                                min={5}
+                                                max={36}
+                                                value={selectedOverlay.fontSize}
+                                                onChange={(e) =>
+                                                  handleUpdatePdfOverlay(selectedOverlay.id, {
+                                                    fontSize: Math.max(5, Math.min(36, Number(e.target.value) || 10)),
+                                                  })
+                                                }
+                                                className="h-7 text-xs font-mono"
+                                              />
+                                            </div>
+                                            <div className="space-y-1">
+                                              <Label className="text-[11px]">Fonte</Label>
+                                              <Select
+                                                value={selectedOverlay.fontFamily || 'default'}
+                                                onValueChange={(v) =>
+                                                  handleUpdatePdfOverlay(selectedOverlay.id, {
+                                                    fontFamily: v === 'default' ? undefined : (v as 'sans' | 'serif' | 'mono'),
+                                                  })
+                                                }
+                                              >
+                                                <SelectTrigger className="h-7 text-[11px] px-2">
+                                                  <SelectValue />
+                                                </SelectTrigger>
+                                                <SelectContent>
+                                                  <SelectItem value="default">Padrão</SelectItem>
+                                                  <SelectItem value="serif">Times</SelectItem>
+                                                  <SelectItem value="sans">Arial</SelectItem>
+                                                  <SelectItem value="mono">Courier</SelectItem>
+                                                </SelectContent>
+                                              </Select>
+                                            </div>
+                                            <div className="space-y-1">
+                                              <Label className="text-[11px]">Negrito</Label>
+                                              {(() => {
+                                                const isFieldBold =
+                                                  selectedOverlay.bold !== undefined
+                                                    ? Boolean(selectedOverlay.bold)
+                                                    : editingTemplate.pdfFontWeight === 'bold';
+                                                return (
+                                                  <Button
+                                                    type="button"
+                                                    size="sm"
+                                                    variant={isFieldBold ? 'default' : 'outline'}
+                                                    className="h-7 w-full text-xs gap-1"
+                                                    onClick={() =>
+                                                      handleUpdatePdfOverlay(selectedOverlay.id, {
+                                                        bold: !isFieldBold,
+                                                      })
+                                                    }
+                                                  >
+                                                    <Bold className="w-3 h-3" />
+                                                    {isFieldBold ? 'Negrito' : 'Normal'}
+                                                  </Button>
+                                                );
+                                              })()}
+                                            </div>
+                                          </div>
+
+                                          <div className="grid grid-cols-3 gap-2">
+                                            <div className="space-y-1">
+                                              <Label className="text-[11px]">Formato</Label>
+                                              <Select
+                                                value={selectedOverlay.textTransform || 'none'}
+                                                onValueChange={(v) =>
+                                                  handleUpdatePdfOverlay(selectedOverlay.id, {
+                                                    textTransform: v as 'none' | 'uppercase' | 'lowercase',
+                                                  })
+                                                }
+                                              >
+                                                <SelectTrigger className="h-7 text-[11px] px-2">
+                                                  <SelectValue />
+                                                </SelectTrigger>
+                                                <SelectContent>
+                                                  <SelectItem value="none">Normal</SelectItem>
+                                                  <SelectItem value="uppercase">MAIÚSCULAS</SelectItem>
+                                                  <SelectItem value="lowercase">minúsculas</SelectItem>
+                                                </SelectContent>
+                                              </Select>
+                                            </div>
+                                            <div className="space-y-1">
+                                              <Label className="text-[11px]">Espaç. letras</Label>
+                                              <Input
+                                                type="number"
+                                                step="0.2"
+                                                min={-2}
+                                                max={8}
+                                                value={selectedOverlay.letterSpacingPt ?? 0}
+                                                onChange={(e) =>
+                                                  handleUpdatePdfOverlay(selectedOverlay.id, {
+                                                    letterSpacingPt: Number(e.target.value) || 0,
+                                                  })
+                                                }
+                                                className="h-7 text-xs font-mono"
+                                              />
+                                            </div>
+                                            <div className="space-y-1">
+                                              <Label className="text-[11px]">Alt. linha</Label>
+                                              <Input
+                                                type="number"
+                                                step="0.05"
+                                                min={0.8}
+                                                max={2.5}
+                                                value={selectedOverlay.lineHeight ?? 1.18}
+                                                onChange={(e) =>
+                                                  handleUpdatePdfOverlay(selectedOverlay.id, {
+                                                    lineHeight: Math.max(0.8, Math.min(2.5, Number(e.target.value) || 1.18)),
+                                                  })
+                                                }
+                                                className="h-7 text-xs font-mono"
+                                              />
+                                            </div>
+                                          </div>
+
+                                          <div className="grid grid-cols-5 gap-1.5">
+                                            <div className="space-y-1">
+                                              <Label className="text-[10px]">Pos. X (%)</Label>
+                                              <Input
+                                                type="number"
+                                                step="0.2"
+                                                min={0}
+                                                max={98}
+                                                value={Number((selectedOverlay.xPct * 100).toFixed(2))}
+                                                onChange={(e) =>
+                                                  handleUpdatePdfOverlay(selectedOverlay.id, {
+                                                    xPct: Math.max(0, Math.min(0.98, (Number(e.target.value) || 0) / 100)),
+                                                  })
+                                                }
+                                                className="h-7 text-[11px] font-mono px-1.5"
+                                              />
+                                            </div>
+                                            <div className="space-y-1">
+                                              <Label className="text-[10px]">Pos. Y (%)</Label>
+                                              <Input
+                                                type="number"
+                                                step="0.2"
+                                                min={0}
+                                                max={98}
+                                                value={Number((selectedOverlay.yPct * 100).toFixed(2))}
+                                                onChange={(e) =>
+                                                  handleUpdatePdfOverlay(selectedOverlay.id, {
+                                                    yPct: Math.max(0, Math.min(0.98, (Number(e.target.value) || 0) / 100)),
+                                                  })
+                                                }
+                                                className="h-7 text-[11px] font-mono px-1.5"
+                                              />
+                                            </div>
+                                            <div className="space-y-1">
+                                              <Label className="text-[10px]">Larg. (%)</Label>
+                                              <Input
+                                                type="number"
+                                                step="0.5"
+                                                min={2}
+                                                max={100}
+                                                value={Number((selectedOverlay.widthPct * 100).toFixed(1))}
+                                                onChange={(e) =>
+                                                  handleUpdatePdfOverlay(selectedOverlay.id, {
+                                                    widthPct: Math.max(0.02, Math.min(1, (Number(e.target.value) || 10) / 100)),
+                                                  })
+                                                }
+                                                className="h-7 text-[11px] font-mono px-1.5"
+                                              />
+                                            </div>
+                                            <div className="space-y-1">
+                                              <Label className="text-[10px]">Alt. (%)</Label>
+                                              <Input
+                                                type="number"
+                                                step="0.2"
+                                                min={1}
+                                                max={60}
+                                                value={Number((selectedOverlay.heightPct * 100).toFixed(2))}
+                                                onChange={(e) =>
+                                                  handleUpdatePdfOverlay(selectedOverlay.id, {
+                                                    heightPct: Math.max(0.01, Math.min(0.6, (Number(e.target.value) || 2) / 100)),
+                                                  })
+                                                }
+                                                className="h-7 text-[11px] font-mono px-1.5"
+                                              />
+                                            </div>
+                                            <div className="space-y-1">
+                                              <Label className="text-[10px]">Cor</Label>
+                                              <Input
+                                                type="color"
+                                                value={selectedOverlay.color || '#000000'}
+                                                onChange={(e) =>
+                                                  handleUpdatePdfOverlay(selectedOverlay.id, { color: e.target.value })
+                                                }
+                                                className="h-7 p-0.5 cursor-pointer"
+                                              />
+                                            </div>
+                                          </div>
+
+                                          <div className="flex flex-wrap items-center justify-between gap-2">
+                                            <div className="inline-flex items-center gap-1">
+                                              <Button
+                                                type="button"
+                                                size="icon"
+                                                variant={(selectedOverlay.align || 'left') === 'left' ? 'secondary' : 'ghost'}
+                                                className="h-7 w-7"
+                                                onClick={() =>
+                                                  handleUpdatePdfOverlay(selectedOverlay.id, { align: 'left' })
+                                                }
+                                              >
+                                                <AlignLeft className="w-3.5 h-3.5" />
+                                              </Button>
+                                              <Button
+                                                type="button"
+                                                size="icon"
+                                                variant={selectedOverlay.align === 'center' ? 'secondary' : 'ghost'}
+                                                className="h-7 w-7"
+                                                onClick={() =>
+                                                  handleUpdatePdfOverlay(selectedOverlay.id, { align: 'center' })
+                                                }
+                                              >
+                                                <AlignCenter className="w-3.5 h-3.5" />
+                                              </Button>
+                                              <Button
+                                                type="button"
+                                                size="icon"
+                                                variant={selectedOverlay.align === 'right' ? 'secondary' : 'ghost'}
+                                                className="h-7 w-7"
+                                                onClick={() =>
+                                                  handleUpdatePdfOverlay(selectedOverlay.id, { align: 'right' })
+                                                }
+                                              >
+                                                <AlignRight className="w-3.5 h-3.5" />
+                                              </Button>
+                                            </div>
+
+                                            <Button
+                                              type="button"
+                                              size="sm"
+                                              variant={selectedOverlay.maskBackground ? 'default' : 'outline'}
+                                              className="h-7 text-[11px] gap-1"
+                                              onClick={() =>
+                                                handleUpdatePdfOverlay(selectedOverlay.id, {
+                                                  maskBackground: !selectedOverlay.maskBackground,
+                                                })
+                                              }
+                                              title="Desenha fundo branco sólido atrás do texto para cobrir e substituir um texto fixo do PDF"
+                                            >
+                                              <Eraser className="w-3 h-3" />
+                                              {selectedOverlay.maskBackground ? 'Cobrindo fundo' : 'Cobrir texto original'}
+                                            </Button>
+                                          </div>
+                                          <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t">
+                                            <span className="text-[11px] text-muted-foreground">Mover posição:</span>
+                                            <div className="inline-flex items-center gap-1">
+                                              <Button
+                                                type="button"
+                                                size="sm"
+                                                variant="outline"
+                                                className="h-6 px-2 text-xs"
+                                                title="Mover para esquerda"
+                                                onClick={() =>
+                                                  handleUpdatePdfOverlay(selectedOverlay.id, {
+                                                    xPct: Math.max(0, selectedOverlay.xPct - 0.005),
+                                                  })
+                                                }
+                                              >
+                                                ←
+                                              </Button>
+                                              <Button
+                                                type="button"
+                                                size="sm"
+                                                variant="outline"
+                                                className="h-6 px-2 text-xs"
+                                                title="Mover para cima"
+                                                onClick={() =>
+                                                  handleUpdatePdfOverlay(selectedOverlay.id, {
+                                                    yPct: Math.max(0, selectedOverlay.yPct - 0.003),
+                                                  })
+                                                }
+                                              >
+                                                ↑
+                                              </Button>
+                                              <Button
+                                                type="button"
+                                                size="sm"
+                                                variant="outline"
+                                                className="h-6 px-2 text-xs"
+                                                title="Mover para baixo"
+                                                onClick={() =>
+                                                  handleUpdatePdfOverlay(selectedOverlay.id, {
+                                                    yPct: Math.min(1 - selectedOverlay.heightPct, selectedOverlay.yPct + 0.003),
+                                                  })
+                                                }
+                                              >
+                                                ↓
+                                              </Button>
+                                              <Button
+                                                type="button"
+                                                size="sm"
+                                                variant="outline"
+                                                className="h-6 px-2 text-xs"
+                                                title="Mover para direita"
+                                                onClick={() =>
+                                                  handleUpdatePdfOverlay(selectedOverlay.id, {
+                                                    xPct: Math.min(1 - selectedOverlay.widthPct, selectedOverlay.xPct + 0.005),
+                                                  })
+                                                }
+                                              >
+                                                →
+                                              </Button>
+                                            </div>
+                                          </div>
+                                        </div>
+                                      ) : (
+                                        <div className="rounded-lg border border-dashed p-3 text-xs text-muted-foreground">
+                                          Clique em uma variável acima e clique no PDF para posicionar um novo campo, ou clique em um campo já posicionado para editar/arrastar.
+                                        </div>
+                                      )}
+
+                                      <div className="space-y-1.5">
+                                        <Label className="text-xs font-semibold">
+                                          Campos posicionados ({pdfOverlays.length})
+                                        </Label>
+                                        <div className="space-y-1.5 max-h-[300px] overflow-y-auto pr-1">
+                                          {pdfOverlays.length === 0 ? (
+                                            <p className="text-[11px] text-muted-foreground italic">
+                                              Nenhum campo posicionado ainda.
+                                            </p>
+                                          ) : (
+                                            pdfOverlays.map((ov, idx) => {
+                                              const isOvBold =
+                                                ov.bold !== undefined
+                                                  ? Boolean(ov.bold)
+                                                  : editingTemplate.pdfFontWeight === 'bold';
+                                              return (
+                                                <div
+                                                  key={ov.id}
+                                                  onClick={() => setSelectedPdfOverlayId(ov.id)}
+                                                  className={`rounded-md border px-2.5 py-1.5 cursor-pointer flex items-center justify-between gap-2 text-xs transition-colors ${
+                                                    ov.id === selectedPdfOverlayId
+                                                      ? 'border-primary bg-primary/5'
+                                                      : 'border-border hover:bg-muted/50'
+                                                  }`}
+                                                >
+                                                  <div className="min-w-0 flex-1">
+                                                    <span className={`font-mono text-[11px] truncate block ${isOvBold ? 'font-bold' : 'font-normal'}`}>
+                                                      #{idx + 1} (P{ov.page}) {ov.text || '(vazio)'}
+                                                    </span>
+                                                  </div>
+                                                  <div className="flex items-center gap-1 shrink-0">
+                                                    <Button
+                                                      type="button"
+                                                      size="icon"
+                                                      variant={isOvBold ? 'default' : 'outline'}
+                                                      className="h-6 w-6 text-[10px] font-bold"
+                                                      title={isOvBold ? 'Desativar Negrito neste campo' : 'Ativar Negrito neste campo'}
+                                                      onClick={(e) => {
+                                                        e.stopPropagation();
+                                                        handleUpdatePdfOverlay(ov.id, { bold: !isOvBold });
+                                                      }}
+                                                    >
+                                                      B
+                                                    </Button>
+                                                    <Button
+                                                      type="button"
+                                                      size="icon"
+                                                      variant="ghost"
+                                                      className="h-6 w-6 text-destructive hover:text-destructive"
+                                                      onClick={(e) => {
+                                                        e.stopPropagation();
+                                                        handleDeletePdfOverlay(ov.id);
+                                                      }}
+                                                    >
+                                                      <Trash2 className="w-3 h-3" />
+                                                    </Button>
+                                                  </div>
+                                                </div>
+                                              );
+                                            })
+                                          )}
+                                        </div>
+                                      </div>
+                                    </div>
+                                  )}
+
+                                  {/* Prévia em tempo real do PDF */}
+                                  <div className="xl:col-span-7 space-y-2">
+                                    <div className="flex flex-wrap items-center justify-between gap-2">
+                                      <Label className="text-xs font-semibold">
+                                        {pdfEditorMode === 'blocks'
+                                          ? 'Renderização em Tempo Real do PDF Modificado (100% Fiel)'
+                                          : 'Editor Visual em Tempo Real (Arraste, redimensione ou use as setas)'}
+                                      </Label>
+                                      {pdfEditorMode === 'overlays' && (
+                                        <div className="inline-flex items-center gap-1">
+                                          <Button
+                                            type="button"
+                                            size="sm"
+                                            variant={pdfEditorShowFilled ? 'secondary' : 'ghost'}
+                                            className="h-6 px-2 text-[11px]"
+                                            onClick={() => setPdfEditorShowFilled(true)}
+                                          >
+                                            Prévia Preenchida
+                                          </Button>
+                                          <Button
+                                            type="button"
+                                            size="sm"
+                                            variant={!pdfEditorShowFilled ? 'secondary' : 'ghost'}
+                                            className="h-6 px-2 text-[11px]"
+                                            onClick={() => setPdfEditorShowFilled(false)}
+                                          >
+                                            PDF Original
+                                          </Button>
+                                        </div>
+                                      )}
+                                    </div>
+                                    {pdfEditorMode === 'cells' ? (
+                                      <PdfLivePreviewFrame
+                                        blob={editorPdfBlob}
+                                        loading={isRenderingEditorPdf}
+                                        cellEditMode
+                                        recipientGrid={editingTemplate.pdfRecipientGrid}
+                                        selectedCellId={selectedCellId}
+                                        onSelectCell={setSelectedCellId}
+                                        onResizeCellWidth={handleUpdateCellWidthPct}
+                                        heightClassName="h-[620px]"
+                                      />
+                                    ) : pdfEditorMode === 'blocks' ? (
+                                      <PdfLivePreviewFrame
+                                        blob={editorPdfBlob}
+                                        loading={isRenderingEditorPdf}
+                                        heightClassName="h-[620px]"
+                                      />
+                                    ) : (
+                                      <PdfLivePreviewFrame
+                                        blob={pdfEditorShowFilled ? editorPdfBlob : editorPdfOriginalBlob}
+                                        loading={pdfEditorShowFilled && isRenderingEditorPdf}
+                                        editable
+                                        transparentBoxes={pdfEditorShowFilled}
+                                        overlays={pdfOverlays}
+                                        selectedOverlayId={selectedPdfOverlayId}
+                                        insertMode={pdfInsertMode}
+                                        onSelectOverlay={setSelectedPdfOverlayId}
+                                        onAddOverlayAt={(page, xPct, yPct) => handleAddPdfOverlayAt(page, xPct, yPct)}
+                                        onUpdateOverlay={handleUpdatePdfOverlay}
+                                        onDeleteOverlay={handleDeletePdfOverlay}
+                                        heightClassName="h-[620px]"
+                                      />
+                                    )}
+                                  </div>
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })()
+                    ) : editingTemplate.kind === 'docx' ? (
                       <div className="space-y-4">
                         <div className="rounded-lg border bg-blue-500/5 border-blue-500/30 p-4 flex flex-wrap items-center justify-between gap-3">
                           <div className="space-y-0.5">
@@ -1279,6 +4075,14 @@ export default function CounterReceipts() {
                             >
                               <Download className="w-3.5 h-3.5" />
                               Baixar Original
+                            </Button>
+                            <Button
+                              size="sm"
+                              className="gap-1.5 text-xs bg-emerald-600 hover:bg-emerald-700 text-white"
+                              onClick={() => pdfReplaceInputRef.current?.click()}
+                            >
+                              <Upload className="w-3.5 h-3.5" />
+                              Trocar por PDF (.pdf)
                             </Button>
                             <Button
                               size="sm"
@@ -1432,26 +4236,37 @@ export default function CounterReceipts() {
                       </div>
                     ) : (
                       <>
-                        <div className="rounded-lg border border-dashed border-blue-500/40 bg-blue-500/5 p-3.5 flex flex-wrap items-center justify-between gap-3">
+                        <div className="rounded-lg border border-dashed border-emerald-500/40 bg-emerald-500/5 p-3.5 flex flex-wrap items-center justify-between gap-3">
                           <div className="space-y-0.5">
                             <p className="text-xs font-semibold text-foreground flex items-center gap-1.5">
-                              <FileUp className="w-4 h-4 text-blue-600" />
-                              Usar um arquivo pronto do Word (.docx) neste modelo
+                              <FileUp className="w-4 h-4 text-emerald-600" />
+                              Usar um arquivo pronto (PDF Direto ou Word .docx) neste modelo
                             </p>
                             <p className="text-[11px] text-muted-foreground">
-                              Anexe seu .docx pronto para manter 100% da formatação original (tabelas, logos, fontes e margens).
+                              Recomendado: anexe seu <strong>PDF pronto (.pdf)</strong> para manter 100% das linhas, bordas e layout sem conversão.
                             </p>
                           </div>
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="outline"
-                            className="gap-1.5 text-xs border-blue-500/40 text-blue-700 dark:text-blue-400 hover:bg-blue-500/10"
-                            onClick={() => docxReplaceInputRef.current?.click()}
-                          >
-                            <Upload className="w-3.5 h-3.5" />
-                            Anexar Word (.docx)
-                          </Button>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <Button
+                              type="button"
+                              size="sm"
+                              className="gap-1.5 text-xs bg-emerald-600 hover:bg-emerald-700 text-white"
+                              onClick={() => pdfReplaceInputRef.current?.click()}
+                            >
+                              <Upload className="w-3.5 h-3.5" />
+                              Anexar PDF (.pdf)
+                            </Button>
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              className="gap-1.5 text-xs border-blue-500/40 text-blue-700 dark:text-blue-400 hover:bg-blue-500/10"
+                              onClick={() => docxReplaceInputRef.current?.click()}
+                            >
+                              <Upload className="w-3.5 h-3.5" />
+                              Anexar Word (.docx)
+                            </Button>
+                          </div>
                         </div>
 
                         <div className="space-y-1.5">

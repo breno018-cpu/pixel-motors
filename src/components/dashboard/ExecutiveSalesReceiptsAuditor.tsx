@@ -1,4 +1,4 @@
-import { useState, useMemo } from 'react';
+import { useState, useMemo, useEffect, useCallback } from 'react';
 import {
   FileCheck2,
   Paperclip,
@@ -14,6 +14,7 @@ import {
   CreditCard,
   Landmark,
   QrCode,
+  RefreshCw,
 } from 'lucide-react';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
@@ -29,7 +30,12 @@ import {
 } from '@/components/ui/table';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { SaleReceiptsModal } from '@/components/sales/SaleReceiptsModal';
-import { getSaleReceipts } from '@/components/sales/ReceiptAttachmentManager';
+import {
+  fetchAllCloudReceiptsMap,
+  getSaleReceipts,
+  type PaymentReceipt,
+} from '@/components/sales/ReceiptAttachmentManager';
+import { reconcileSaleReceipts } from '@/lib/receiptOcrParser';
 import { ConsolidatedSaleItem } from '@/hooks/useConsolidatedSales';
 import { formatCurrencyBRL } from '@/lib/dealershipSheetParser';
 import { isMontesClarosStore, getStoreDisplayName } from '@/lib/storeResolution';
@@ -61,6 +67,22 @@ export function ExecutiveSalesReceiptsAuditor({ sales }: ExecutiveSalesReceiptsA
   const [receiptFilter, setReceiptFilter] = useState<'all' | 'with_receipt' | 'missing_receipt'>('all');
   const [selectedSaleForModal, setSelectedSaleForModal] = useState<any | null>(null);
   const [modalOpen, setModalOpen] = useState(false);
+  const [cloudReceiptsMap, setCloudReceiptsMap] = useState<Record<string, PaymentReceipt[]>>({});
+  const [isSyncingCloud, setIsSyncingCloud] = useState(false);
+
+  const syncCloudReceipts = useCallback(async () => {
+    setIsSyncingCloud(true);
+    try {
+      const map = await fetchAllCloudReceiptsMap();
+      setCloudReceiptsMap(map);
+    } finally {
+      setIsSyncingCloud(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void syncCloudReceipts();
+  }, [syncCloudReceipts]);
 
   // Lista de meses disponíveis nas vendas
   const availableMonths = useMemo(() => {
@@ -77,11 +99,12 @@ export function ExecutiveSalesReceiptsAuditor({ sales }: ExecutiveSalesReceiptsA
     return Array.from(set).sort().reverse();
   }, [sales, currentMonthKey]);
 
-  // Mapeia cada venda verificando APENAS comprovantes REAIS anexados (com URL ou arquivo válido)
+  // Mapeia cada venda verificando comprovantes REAIS da nuvem (Supabase DB + Storage) + cache local
   const salesWithReceiptStatus = useMemo(() => {
     return sales.map((sale) => {
-      const rawReceipts = getSaleReceipts(sale.id);
-      // Filtra estritamente comprovantes reais com URL/base64 de imagem ou PDF válido
+      const cloudList = cloudReceiptsMap[sale.id] || [];
+      const localList = getSaleReceipts(sale.id);
+      const rawReceipts = cloudList.length > 0 ? cloudList : localList;
       const realReceipts = rawReceipts.filter(
         (r) =>
           r &&
@@ -92,13 +115,27 @@ export function ExecutiveSalesReceiptsAuditor({ sales }: ExecutiveSalesReceiptsA
             r.url.startsWith('/'))
       );
 
+      const reconciliation = reconcileSaleReceipts(
+        {
+          total: Number(sale.valor) || 0,
+          pix: Number(sale.pix) || 0,
+          dinheiro: Number(sale.dinheiro) || 0,
+          cartao: Number(sale.cartao) || 0,
+          financiamento: Number(sale.financiamento) || 0,
+          carta_credito: Number(sale.carta_credito) || 0,
+          banco: sale.banco,
+        },
+        realReceipts
+      );
+
       return {
         ...sale,
         receiptsCount: realReceipts.length,
         hasReceipts: realReceipts.length > 0,
+        reconciliation,
       };
     });
-  }, [sales]);
+  }, [sales, cloudReceiptsMap]);
 
   // Filtros combinados com isolamento estrito por Mês Selecionado
   const filteredSales = useMemo(() => {
@@ -168,6 +205,10 @@ export function ExecutiveSalesReceiptsAuditor({ sales }: ExecutiveSalesReceiptsA
       buyer_cpf: sale.lead_mapping || '',
       sale_price: sale.valor,
       status: sale.is_permitted ? 'concluido' : 'pendente',
+      down_payment_pix: sale.pix || 0,
+      down_payment_cash: sale.dinheiro || 0,
+      down_payment_card: sale.cartao || 0,
+      financing_bank: sale.banco || null,
       vehicle: {
         brand: 'SHINERAY',
         model: sale.modelo,
@@ -176,6 +217,12 @@ export function ExecutiveSalesReceiptsAuditor({ sales }: ExecutiveSalesReceiptsA
       },
       external_data: {
         vehicle_model_custom: sale.modelo,
+        pix: sale.pix || 0,
+        dinheiro: sale.dinheiro || 0,
+        cartao: sale.cartao || 0,
+        financiamento: sale.financiamento || 0,
+        carta_credito: sale.carta_credito || 0,
+        banco: sale.banco || null,
       },
     });
     setModalOpen(true);
@@ -311,6 +358,20 @@ export function ExecutiveSalesReceiptsAuditor({ sales }: ExecutiveSalesReceiptsA
                   onChange={(e) => setSearchTerm(e.target.value)}
                 />
               </div>
+
+              {/* Botão Sincronizar Nuvem */}
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => void syncCloudReceipts()}
+                disabled={isSyncingCloud}
+                className="h-8 px-2.5 text-xs rounded-xl gap-1.5 bg-background font-semibold"
+                title="Atualizar comprovantes salvos na nuvem"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isSyncingCloud ? 'animate-spin text-primary' : ''}`} />
+                <span className="hidden sm:inline">{isSyncingCloud ? 'Sincronizando...' : 'Sincronizar Nuvem'}</span>
+              </Button>
             </div>
           </div>
         </CardHeader>
@@ -399,10 +460,28 @@ export function ExecutiveSalesReceiptsAuditor({ sales }: ExecutiveSalesReceiptsA
 
                       <TableCell className="text-center">
                         {sale.hasReceipts ? (
-                          <Badge className="bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-bold gap-1 px-2 py-0.5">
-                            <CheckCircle2 className="w-3 h-3" />
-                            {sale.receiptsCount} {sale.receiptsCount === 1 ? 'real' : 'reais'}
-                          </Badge>
+                          <div className="flex flex-col items-center gap-0.5">
+                            <Badge
+                              className={`text-[10px] font-bold gap-1 px-2 py-0.5 ${
+                                sale.reconciliation.overallStatus === 'justified'
+                                  ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                                  : sale.reconciliation.overallStatus === 'partial'
+                                    ? 'bg-amber-500 hover:bg-amber-600 text-white'
+                                    : 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                              }`}
+                            >
+                              <CheckCircle2 className="w-3 h-3" />
+                              {sale.reconciliation.overallStatus === 'justified'
+                                ? '100% Conferido'
+                                : `${sale.receiptsCount} ${sale.receiptsCount === 1 ? 'anexo' : 'anexos'}`}
+                            </Badge>
+                            {sale.reconciliation.provenTotal > 0 &&
+                              sale.reconciliation.overallStatus === 'partial' && (
+                                <span className="text-[9.5px] font-bold text-amber-700 dark:text-amber-400 whitespace-nowrap">
+                                  Falta {formatCurrencyBRL(sale.reconciliation.missingTotal)}
+                                </span>
+                              )}
+                          </div>
                         ) : (
                           <Badge variant="outline" className="text-rose-600 border-rose-300 bg-rose-50 dark:bg-rose-950/40 text-[10px] font-bold gap-1 px-2 py-0.5">
                             <AlertCircle className="w-3 h-3" />
@@ -435,7 +514,12 @@ export function ExecutiveSalesReceiptsAuditor({ sales }: ExecutiveSalesReceiptsA
       {selectedSaleForModal && (
         <SaleReceiptsModal
           open={modalOpen}
-          onOpenChange={setModalOpen}
+          onOpenChange={(open) => {
+            setModalOpen(open);
+            if (!open) {
+              void syncCloudReceipts();
+            }
+          }}
           sale={selectedSaleForModal}
           vehicleName={selectedSaleForModal.external_data?.vehicle_model_custom}
         />

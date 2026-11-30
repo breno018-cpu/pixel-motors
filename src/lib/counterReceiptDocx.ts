@@ -110,7 +110,7 @@ export async function deleteDocxTemplateBlob(id: string): Promise<void> {
 }
 
 const TARGET_XML_REGEX = /^word\/(document|header\d+|footer\d+)\.xml$/i;
-const PLACEHOLDER_REGEX = /\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}/g;
+const PLACEHOLDER_REGEX = /\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}|\{\s*(uf|cep)\s*\}/gi;
 
 export interface DocxTextBlock {
   blockKey: string;
@@ -256,7 +256,11 @@ export async function inspectDocxPlaceholders(buffer: ArrayBuffer): Promise<stri
       let match: RegExpExecArray | null;
       PLACEHOLDER_REGEX.lastIndex = 0;
       while ((match = PLACEHOLDER_REGEX.exec(fullText)) !== null) {
-        found.add(`{{${match[1]}}}`);
+        if (match[2]) {
+          found.add(`{${match[2].toLowerCase()}}`);
+        } else if (match[1]) {
+          found.add(`{{${match[1]}}}`);
+        }
       }
     }
   }
@@ -279,8 +283,9 @@ export async function fillDocxTemplate(
 
   const normalizedMap: Record<string, string> = {};
   for (const [k, v] of Object.entries(values)) {
-    const cleanKey = k.replace(/^\{\{\s*|\s*\}\}$/g, '').trim();
+    const cleanKey = k.replace(/^\{\{?\s*|\s*\}?\}$/g, '').trim();
     normalizedMap[cleanKey] = v ?? '';
+    normalizedMap[cleanKey.toLowerCase()] = v ?? '';
   }
 
   for (const name of getSortedTargetXmlFiles(zip)) {
@@ -299,20 +304,22 @@ export async function fillDocxTemplate(
       }));
 
       const fullText = segments.map((s) => s.text).join('');
-      if (!fullText.includes('{{')) continue;
+      if (!fullText.includes('{')) continue;
 
       const matches: Array<{ start: number; end: number; key: string }> = [];
       PLACEHOLDER_REGEX.lastIndex = 0;
       let m: RegExpExecArray | null;
       while ((m = PLACEHOLDER_REGEX.exec(fullText)) !== null) {
-        matches.push({ start: m.index, end: m.index + m[0].length, key: m[1].trim() });
+        const key = (m[1] || m[2] || '').trim();
+        matches.push({ start: m.index, end: m.index + m[0].length, key });
       }
       if (matches.length === 0) continue;
 
       for (let mi = matches.length - 1; mi >= 0; mi--) {
         const { start, end, key } = matches[mi];
-        if (!(key in normalizedMap)) continue;
-        const replacement = normalizedMap[key];
+        const resolvedKey = key in normalizedMap ? key : key.toLowerCase();
+        if (!(resolvedKey in normalizedMap)) continue;
+        const replacement = normalizedMap[resolvedKey];
 
         let cursor = 0;
         let firstReplaced = false;

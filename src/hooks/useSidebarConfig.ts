@@ -43,7 +43,7 @@ function load(key: string): SidebarConfig {
 }
 
 export function useSidebarConfig() {
-  const { profile, roles, can, hasElevatedAccess } = useAuth();
+  const { profile, roles, can, hasElevatedAccess, isAdmin } = useAuth();
   const key = `${STORAGE_PREFIX}${profile?.id ?? 'anon'}`;
   const [config, setConfig] = useState<SidebarConfig>(() => load(key));
 
@@ -98,6 +98,10 @@ export function useSidebarConfig() {
 
   // Items the current user is allowed to see (role filter)
   const allowedItems: SidebarMenuItem[] = ALL_MENU_ITEMS.filter((item) => {
+    // Itens exclusivos do administrador principal (Breno)
+    if (item.ownerOnly && !isAdmin) {
+      return false;
+    }
     // Se o item exige cargos específicos e o usuário não for admin/gerente, bloqueia
     if (item.roles && item.roles.length > 0) {
       if (!isMaster && !item.roles.some((r) => roles.includes(r as any))) {

@@ -134,7 +134,7 @@ const App = () => {
               <Route
                 path="/counter-receipts"
                 element={
-                  <ProtectedRoute allowedRoles={['admin', 'gerente', 'dono_loja']}>
+                  <ProtectedRoute adminOnly>
                     <MainLayout>
                       <CounterReceipts />
                     </MainLayout>

@@ -13,10 +13,11 @@ interface ProtectedRouteProps {
   requiredRole?: 'admin' | 'gerente' | 'dono_loja' | 'revendedor' | 'vendedor' | 'vendedor_plus' | 'vendedor_externo' | 'visualizador';
   permission?: string;
   allowedRoles?: Array<'admin' | 'gerente' | 'dono_loja' | 'revendedor' | 'vendedor' | 'vendedor_plus' | 'vendedor_externo' | 'visualizador'>;
+  adminOnly?: boolean;
 }
 
-export function ProtectedRoute({ children, requiredRole, allowedRoles, permission }: ProtectedRouteProps) {
-  const { user, profile, roles, can, signOut, isLoading, isDataReady, mustChangePassword, clearMustChangePassword, hasElevatedAccess } = useAuth();
+export function ProtectedRoute({ children, requiredRole, allowedRoles, permission, adminOnly }: ProtectedRouteProps) {
+  const { user, profile, roles, can, signOut, isLoading, isDataReady, mustChangePassword, clearMustChangePassword, hasElevatedAccess, isAdmin } = useAuth();
   const location = useLocation();
   const [passwordDialogOpen, setPasswordDialogOpen] = useState(false);
   const { needsAcceptance, isChecking, markAccepted } = useEulaAcceptance();
@@ -71,6 +72,24 @@ export function ProtectedRoute({ children, requiredRole, allowedRoles, permissio
 
   if (!user) {
     return <Navigate to="/auth" state={{ from: location }} replace />;
+  }
+
+  if (adminOnly && !isAdmin) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-background p-4">
+        <div className="max-w-md w-full text-center p-6 rounded-xl border border-border bg-card space-y-3 shadow-sm">
+          <div className="w-12 h-12 rounded-full bg-amber-500/10 text-amber-600 mx-auto flex items-center justify-center">
+            <Lock className="w-6 h-6" />
+          </div>
+          <h1 className="text-xl font-display font-bold text-foreground">
+            Acesso Exclusivo
+          </h1>
+          <p className="text-xs text-muted-foreground leading-relaxed">
+            A emissão de Nota / Recibo de Balcão é restrita exclusivamente ao administrador principal.
+          </p>
+        </div>
+      </div>
+    );
   }
 
   const hasExecutiveAccess = Boolean(hasElevatedAccess);

@@ -36,6 +36,7 @@ import { useAuth } from '@/contexts/AuthContext';
 import { validateSellerSalesAccess } from '@/lib/salesScope';
 import {
   ReceiptAttachmentManager,
+  fetchSaleReceiptsFromCloud,
   getSaleReceipts,
 } from '@/components/sales/ReceiptAttachmentManager';
 import {
@@ -59,6 +60,11 @@ interface SaleReceiptsModalProps {
     buyer_address?: string;
     sale_price?: number;
     status?: string;
+    down_payment_pix?: number | null;
+    down_payment_cash?: number | null;
+    down_payment_card?: number | null;
+    financing_bank?: string | null;
+    payment_method?: string | null;
     vehicle?: {
       brand?: string;
       model?: string;
@@ -144,12 +150,33 @@ export function SaleReceiptsModal({
     currency: 'BRL',
   }).format(Number(sale.sale_price) || 0);
 
+  const paymentBreakdown = React.useMemo(() => {
+    const pix = Number(sale.down_payment_pix ?? ext.pix ?? 0) || 0;
+    const dinheiro = Number(sale.down_payment_cash ?? ext.dinheiro ?? 0) || 0;
+    const cartao = Number(sale.down_payment_card ?? ext.cartao ?? 0) || 0;
+    const financiamento = Number(ext.financiamento ?? 0) || 0;
+    const carta_credito = Number(ext.carta_credito ?? 0) || 0;
+    const total = Number(sale.sale_price) || pix + dinheiro + cartao + financiamento + carta_credito;
+    return {
+      total,
+      pix,
+      dinheiro,
+      cartao,
+      financiamento,
+      carta_credito,
+      banco: (sale.financing_bank || ext.banco || null) as string | null,
+    };
+  }, [sale, ext]);
+
   // Sincroniza estado inicial ao abrir
   useEffect(() => {
     if (open && sale.id) {
       setActiveTab(defaultTab);
       const currentReceipts = getSaleReceipts(sale.id);
       setReceiptCount(currentReceipts.length);
+      fetchSaleReceiptsFromCloud(sale.id)
+        .then((cloudReceipts) => setReceiptCount(cloudReceipts.length))
+        .catch(() => {});
 
       // Carrega dados da NF do contrato e da lista de NFs
       const contractNf = {
@@ -693,6 +720,7 @@ export function SaleReceiptsModal({
             <ReceiptAttachmentManager
               saleId={sale.id}
               saleTitle={sale.buyer_name}
+              paymentBreakdown={paymentBreakdown}
               onReceiptsChange={(items) => setReceiptCount(items.length)}
             />
           </TabsContent>

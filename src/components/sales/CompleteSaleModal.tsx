@@ -133,11 +133,25 @@ export function CompleteSaleModal({
   const [storeId, setStoreId] = useState('');
   const [sellerName, setSellerName] = useState('');
 
-  useEffect(() => {
-    if (open && isRestrictedSeller && sellerStore?.storeId) {
-      setStoreId(sellerStore.storeId);
+  const normalizedSellerStoreUuid = useMemo(() => {
+    const raw = (sellerStore?.storeId || '').toLowerCase().trim();
+    if (raw === 'store-multimarcas' || raw === STORE_MONTESCLAROS_MULTIMARCAS_UUID || raw.includes('multimarcas')) {
+      return STORE_MONTESCLAROS_MULTIMARCAS_UUID;
     }
-  }, [open, isRestrictedSeller, sellerStore]);
+    if (raw === 'store-montesclaros' || raw === STORE_MONTESCLAROS_UUID || raw.includes('montes')) {
+      return STORE_MONTESCLAROS_UUID;
+    }
+    if (raw === 'store-divinopolis' || raw === STORE_DIVINOPOLIS_UUID || raw.includes('divin')) {
+      return STORE_DIVINOPOLIS_UUID;
+    }
+    return '';
+  }, [sellerStore]);
+
+  useEffect(() => {
+    if (open && isRestrictedSeller && normalizedSellerStoreUuid) {
+      setStoreId(normalizedSellerStoreUuid);
+    }
+  }, [open, isRestrictedSeller, normalizedSellerStoreUuid]);
 
   const [vehicleId, setVehicleId] = useState('');
   const [vehicleModel, setVehicleModel] = useState('');
@@ -221,7 +235,11 @@ export function CompleteSaleModal({
         setBuyerPhone(ps.buyer_phone ? maskPhone(ps.buyer_phone) : '');
         setBuyerEmail(ps.buyer_email || '');
         setBuyerAddress(ps.buyer_address || '');
-        setStoreId(ps.store_id || stores[0]?.id || '');
+        setStoreId(
+          isRestrictedSeller && normalizedSellerStoreUuid
+            ? normalizedSellerStoreUuid
+            : ps.store_id || normalizedSellerStoreUuid || STORE_DIVINOPOLIS_UUID
+        );
         setVehicleId(ps.vehicle_id || '');
 
         const ext = (ps.external_data || {}) as any;
@@ -240,7 +258,7 @@ export function CompleteSaleModal({
           setVehicleChassis(v.chassis || '');
           setVehicleColor(v.color || '');
           setVehicleYear(v.year ? String(v.year) : '');
-          if (v.store_id) setStoreId(v.store_id);
+          if (v.store_id && !isRestrictedSeller) setStoreId(v.store_id);
         } else if (ext?.vehicle_model_custom) {
           setVehicleModel(ext.vehicle_model_custom);
           setVehicleChassis(ext.vehicle_chassis_custom || ext.chassi || '');
@@ -509,7 +527,13 @@ export function CompleteSaleModal({
     try {
       // REGRA: Identifica a concessionária correta do veículo a partir do cadastro em Organização
       const selectedVehicle = vehicles.find((v) => v.id === vehicleId);
-      const targetStoreId = storeId || selectedVehicle?.store_id || (user as any)?.user_metadata?.store_id || stores[0]?.id;
+      const targetStoreId =
+        (isRestrictedSeller && normalizedSellerStoreUuid ? normalizedSellerStoreUuid : '') ||
+        storeId ||
+        selectedVehicle?.store_id ||
+        (user as any)?.user_metadata?.store_id ||
+        normalizedSellerStoreUuid ||
+        STORE_DIVINOPOLIS_UUID;
       const selectedStoreData = getStoreFromDatabase(targetStoreId, stores);
 
       const selectedTemplate = templates.find((t) => t.id === templateId) || templates[0];

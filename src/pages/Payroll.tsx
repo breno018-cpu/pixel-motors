@@ -113,7 +113,7 @@ import LancamentoRapidoFimDeMes from '@/components/payroll/LancamentoRapidoFimDe
 import { ConfigComissoesCargoTab } from '@/components/payroll/ConfigComissoesCargoTab';
 import { TabTransition } from '@/components/ui/TabTransition';
 import { ErrorBoundary } from '@/components/common/ErrorBoundary';
-import { resolveSaleStore } from '@/lib/storeResolution';
+import { resolveSaleStore, isMontesClarosStore } from '@/lib/storeResolution';
 
 const MONTHS = [
   'Janeiro',
@@ -137,8 +137,9 @@ function fmt(v: number | string) {
 }
 
 export default function Payroll() {
-  const { hasElevatedAccess } = useAuth();
+  const { hasElevatedAccess, user, profile } = useAuth();
   const { toast } = useToast();
+  const [modoPreviaMocEMinha, setModoPreviaMocEMinha] = useState(false);
 
   const [abaPrincipal, setAbaPrincipal] = useState<
     | 'DASHBOARD'
@@ -339,24 +340,54 @@ export default function Payroll() {
 
   if (!hasElevatedAccess) return <Navigate to="/" replace />;
 
-  // Indicadores consolidados do mês
-  const totalSalariosBrutos = linhasFolhaMes.reduce(
+  // Quando o modo "Prévia: Montes Claros + Minha" estiver ativo, restringe todos os cards e a tabela
+  // apenas aos colaboradores de Montes Claros + o próprio usuário logado!
+  const isCurrentUserEmployee = (f: FuncionarioConcessionaria): boolean => {
+    const uid = user?.id || '';
+    const pid = profile?.id || '';
+    const uEmail = (user?.email || '').trim().toLowerCase();
+    const uName = (profile?.full_name || '').trim().toLowerCase();
+    if (uid && (f.profile_id === uid || f.id === uid)) return true;
+    if (pid && f.profile_id === pid) return true;
+    if (uEmail && f.email && f.email.trim().toLowerCase() === uEmail) return true;
+    if (uName && f.nome && f.nome.trim().toLowerCase() === uName) return true;
+    return false;
+  };
+
+  const linhasEscopoAtivo = modoPreviaMocEMinha
+    ? linhasFolhaMes.filter((l) => {
+        const f = l.funcionario;
+        if (isCurrentUserEmployee(f)) return true;
+        const stObj = stores.find((s) => s.id === f.store_id);
+        const cityNorm = (stObj?.city || '').toLowerCase();
+        const nameNorm = `${f.storeName || ''} ${stObj?.name || ''}`.toLowerCase();
+        return (
+          isMontesClarosStore(f.store_id, f.storeName) ||
+          cityNorm.includes('montes claros') ||
+          nameNorm.includes('montes claros') ||
+          nameNorm.includes('moc')
+        );
+      })
+    : linhasFolhaMes;
+
+  // Indicadores consolidados do mês (respeitam o modo Prévia Montes Claros + Minha!)
+  const totalSalariosBrutos = linhasEscopoAtivo.reduce(
     (acc, l) => acc + (Number(l.resultado?.totalProventos) || 0),
     0,
   );
-  const totalLiquidoGeral = linhasFolhaMes.reduce(
+  const totalLiquidoGeral = linhasEscopoAtivo.reduce(
     (acc, l) => acc + (Number(l.resultado?.salarioLiquido) || 0),
     0,
   );
-  const totalComissoesGeral = linhasFolhaMes.reduce(
+  const totalComissoesGeral = linhasEscopoAtivo.reduce(
     (acc, l) => acc + (Number(l.resultado?.totalComissoes) || 0),
     0,
   );
-  const totalMotosVendidasFolha = linhasFolhaMes.reduce(
+  const totalMotosVendidasFolha = linhasEscopoAtivo.reduce(
     (acc, l) => acc + (Number(l.resultado?.motosVendidas) || 0),
     0,
   );
-  const totalCustoEmpresa = linhasFolhaMes.reduce(
+  const totalCustoEmpresa = linhasEscopoAtivo.reduce(
     (acc, l) => acc + (Number(l.resultado?.custoTotalEmpresa) || 0),
     0,
   );
@@ -365,13 +396,13 @@ export default function Payroll() {
       ? (vendasMes?.motosPorLoja[selectedStoreId] ?? 0)
       : (vendasMes?.totalMotosGeral ?? 0);
 
-  const qtdPagosMes = linhasFolhaMes.filter((l) => l.folhaItem?.rawStatus === 'pago').length;
-  const qtdPendentesMes = linhasFolhaMes.length - qtdPagosMes;
-  const valorPendenteLiquido = linhasFolhaMes
+  const qtdPagosMes = linhasEscopoAtivo.filter((l) => l.folhaItem?.rawStatus === 'pago').length;
+  const qtdPendentesMes = linhasEscopoAtivo.length - qtdPagosMes;
+  const valorPendenteLiquido = linhasEscopoAtivo
     .filter((l) => l.folhaItem?.rawStatus !== 'pago')
     .reduce((acc, l) => acc + l.resultado.salarioLiquido, 0);
 
-  const linhasFolhaFiltradas = linhasFolhaMes.filter((l) => {
+  const linhasFolhaFiltradas = linhasEscopoAtivo.filter((l) => {
     const f = l.funcionario;
     const isPago = l.folhaItem?.rawStatus === 'pago';
     if (filtroSetorFolha !== 'all' && f.departamento !== filtroSetorFolha) return false;
@@ -751,7 +782,36 @@ export default function Payroll() {
         description={`${empresaHook.razaoSocial}${empresaHook.cnpj ? ` • CNPJ ${empresaHook.cnpj}` : ''}`}
         actions={
           <div className="flex flex-wrap items-center gap-2">
-            <Select value={selectedStoreId} onValueChange={setSelectedStoreId}>
+            <Button
+              type="button"
+              size="sm"
+              variant={modoPreviaMocEMinha ? 'default' : 'outline'}
+              className={cn(
+                'h-9 text-xs gap-1.5 font-semibold',
+                modoPreviaMocEMinha
+                  ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                  : 'border-emerald-500/40 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-500/10'
+              )}
+              onClick={() => {
+                const next = !modoPreviaMocEMinha;
+                setModoPreviaMocEMinha(next);
+                if (next) {
+                  setSelectedStoreId('all');
+                  setAbaPrincipal('DASHBOARD');
+                }
+              }}
+            >
+              <Building2 className="w-3.5 h-3.5" />
+              {modoPreviaMocEMinha ? 'Prévia: Montes Claros + Minha (Ativa)' : 'Prévia: Montes Claros + Minha'}
+            </Button>
+
+            <Select
+              value={selectedStoreId}
+              onValueChange={(val) => {
+                setModoPreviaMocEMinha(false);
+                setSelectedStoreId(val);
+              }}
+            >
               <SelectTrigger className="h-9 w-[200px] text-xs bg-card">
                 <Store className="w-3.5 h-3.5 mr-1.5 text-muted-foreground" />
                 <SelectValue placeholder="Unidade" />
@@ -802,6 +862,49 @@ export default function Payroll() {
           </div>
         }
       />
+
+      {modoPreviaMocEMinha && (
+        <div className="rounded-2xl border border-emerald-500/40 bg-emerald-500/8 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <div className="w-8 h-8 rounded-xl bg-emerald-600/15 text-emerald-700 dark:text-emerald-400 flex items-center justify-center shrink-0">
+              <Building2 className="w-4 h-4" />
+            </div>
+            <div className="text-xs">
+              <p className="font-bold text-foreground">
+                Prévia Ativa: Montes Claros + Minha Folha ({linhasEscopoAtivo.length} colaborador{linhasEscopoAtivo.length === 1 ? '' : 'es'})
+              </p>
+              <p className="text-muted-foreground">
+                Bruto: <strong className="text-foreground">{fmt(totalSalariosBrutos)}</strong> • Comissões:{' '}
+                <strong className="text-foreground">{fmt(totalComissoesGeral)}</strong> • Líquido a Pagar:{' '}
+                <strong className="text-emerald-700 dark:text-emerald-400">{fmt(totalLiquidoGeral)}</strong>
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="h-8 text-xs gap-1.5 bg-background"
+              onClick={handleExportarRelatorioPagamentosCSV}
+              disabled={linhasFolhaFiltradas.length === 0}
+            >
+              <Download className="w-3.5 h-3.5" />
+              Exportar PIX / CSV
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              className="h-8 text-xs text-muted-foreground hover:text-foreground"
+              onClick={() => setModoPreviaMocEMinha(false)}
+            >
+              Ver todas as lojas
+            </Button>
+          </div>
+        </div>
+      )}
 
       {/* ============================================================ */}
       {/* 1. ABA DASHBOARD & FOLHA MENSAL */}

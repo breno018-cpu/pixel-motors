@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { renderAsync } from 'docx-preview';
 import { ZoomIn, ZoomOut, Maximize2 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import { enhanceRenderedDocxDom, normalizeDocxForPreview } from '@/lib/docxPreviewEnhancer';
 
 interface DocxLivePreviewFrameProps {
   blob: Blob | null;
@@ -27,7 +28,12 @@ export function DocxLivePreviewFrame({
   const [renderError, setRenderError] = useState<string | null>(null);
   const [rendering, setRendering] = useState(false);
   const [zoomMode, setZoomMode] = useState<'fit' | '100'>('fit');
+  const zoomModeRef = useRef<'fit' | '100'>('fit');
   const [computedScale, setComputedScale] = useState<number>(1);
+
+  useEffect(() => {
+    zoomModeRef.current = zoomMode;
+  }, [zoomMode]);
 
   useEffect(() => {
     onIframeReady?.(iframeRef.current);
@@ -108,6 +114,10 @@ export function DocxLivePreviewFrame({
     }
     @media print {
       @page { size: A4; margin: 0; }
+      * {
+        -webkit-print-color-adjust: exact !important;
+        print-color-adjust: exact !important;
+      }
       html, body { background: #ffffff !important; }
       #docx-host { padding: 0 !important; }
       .docx-wrapper {
@@ -131,7 +141,12 @@ export function DocxLivePreviewFrame({
         const host = doc.getElementById('docx-host');
         if (!host || cancelled) return;
 
-        await renderAsync(blob, host, doc.head, {
+        // Normaliza bordas internas de tabela (insideH/insideV), linhas VML/DrawingML,
+        // bordas de parágrafo e bordas de página antes de entregar ao docx-preview
+        const { blob: normalizedBlob, pageBorders } = await normalizeDocxForPreview(blob);
+        if (cancelled) return;
+
+        await renderAsync(normalizedBlob, host, doc.head, {
           inWrapper: true,
           ignoreWidth: false,
           ignoreHeight: false,
@@ -148,10 +163,17 @@ export function DocxLivePreviewFrame({
         });
 
         if (cancelled) return;
+
+        // Pós-processa imediatamente e novamente após o rAF interno do docx-preview
+        // (que sobrescreve width/height de SVGs de <v:line> com 0 via getBBox)
+        enhanceRenderedDocxDom(doc, pageBorders);
         requestAnimationFrame(() => {
-          if (!cancelled && iframeRef.current) {
-            applyScaleToIframe(iframeRef.current, zoomMode);
-          }
+          if (cancelled || !iframeRef.current) return;
+          requestAnimationFrame(() => {
+            if (cancelled || !iframeRef.current?.contentDocument) return;
+            enhanceRenderedDocxDom(iframeRef.current.contentDocument, pageBorders);
+            applyScaleToIframe(iframeRef.current, zoomModeRef.current);
+          });
         });
       } catch (err) {
         if (!cancelled) {

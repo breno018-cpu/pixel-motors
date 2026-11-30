@@ -429,11 +429,15 @@ export function getStoreFromDatabase(
       const sId = (s.id || '').toLowerCase();
       const sName = (s.name || '').toLowerCase();
       const sCity = (s.city || '').toLowerCase();
+      const sIsMulti =
+        sId === STORE_MONTESCLAROS_MULTIMARCAS_UUID ||
+        sName.includes('multimarcas') ||
+        sName.includes('seminovos');
       return (
         sId === cleanRef ||
         sName === cleanRef ||
         (cleanRef && (sName.includes(cleanRef) || cleanRef.includes(sName))) ||
-        (cleanRef && (sCity.includes(cleanRef) || cleanRef.includes(sCity)))
+        (cleanRef && !sIsMulti && (sCity.includes(cleanRef) || cleanRef.includes(sCity)))
       );
     });
 

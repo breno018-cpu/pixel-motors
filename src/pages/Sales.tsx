@@ -1,4 +1,4 @@
-import { useState, useMemo, useEffect } from 'react';
+import { useState, useMemo, useEffect, useCallback } from 'react';
 import { 
   Search, ShoppingCart, Calendar, Store, User, Car, Bike, Plus,
   TrendingUp, DollarSign, Clock, CheckCircle, AlertCircle, AlertTriangle, FileText,
@@ -51,7 +51,11 @@ import { CompleteSaleModal } from '@/components/sales/CompleteSaleModal';
 import { SaleReceiptsModal } from '@/components/sales/SaleReceiptsModal';
 import { SaleManageModal } from '@/components/sales/SaleManageModal';
 import { SalesSecondCopyCenter } from '@/components/sales/SalesSecondCopyCenter';
-import { getSaleReceipts } from '@/components/sales/ReceiptAttachmentManager';
+import {
+  getSaleReceipts,
+  fetchAllCloudReceiptsMap,
+  PaymentReceipt,
+} from '@/components/sales/ReceiptAttachmentManager';
 import { CloudMonthlySpreadsheet } from '@/components/sheets/CloudMonthlySpreadsheet';
 import { ONEDRIVE_DEFAULT_URL, SheetRowV9, parseBackupCsv } from '@/lib/dealershipSheetParser';
 import { extractInstallmentInfoFromNotes } from '@/lib/contractDataResolver';
@@ -252,6 +256,20 @@ export default function Sales() {
   const [selectedSaleForManage, setSelectedSaleForManage] = useState<any | null>(null);
   const [manageDefaultTab, setManageDefaultTab] = useState<'cadastro' | 'veiculo' | 'finalizacao' | 'documentos'>('cadastro');
   const [copiedChassisId, setCopiedChassisId] = useState<string | null>(null);
+  const [cloudReceiptsMap, setCloudReceiptsMap] = useState<Record<string, PaymentReceipt[]>>({});
+
+  const syncCloudReceipts = useCallback(async () => {
+    try {
+      const map = await fetchAllCloudReceiptsMap();
+      setCloudReceiptsMap(map);
+    } catch {
+      // Fallback local mantido automaticamente via getSaleReceipts
+    }
+  }, []);
+
+  useEffect(() => {
+    void syncCloudReceipts();
+  }, [syncCloudReceipts]);
 
   const handleCopyChassis = (chassisText: string, contractNumber?: string) => {
     if (!chassisText) return;
@@ -1125,6 +1143,7 @@ export default function Sales() {
               const isCancelled = sale.status === 'cancelado';
               const saleChassis = getSaleChassis(sale);
               const receiptsCount = Math.max(
+                cloudReceiptsMap[sale.id]?.length || 0,
                 getSaleReceipts(sale.id).length,
                 ((sale.external_data as any)?.receipts as any[])?.length || 0,
                 sale.evidence_paths?.length || 0,
@@ -1292,6 +1311,7 @@ export default function Sales() {
                   const isCancelled = sale.status === 'cancelado';
                   const saleChassis = getSaleChassis(sale);
                   const receiptsCount = Math.max(
+                    cloudReceiptsMap[sale.id]?.length || 0,
                     getSaleReceipts(sale.id).length,
                     ((sale.external_data as any)?.receipts as any[])?.length || 0,
                     sale.evidence_paths?.length || 0,
@@ -1527,6 +1547,7 @@ export default function Sales() {
             if (!open) {
               setSelectedSaleForReceipts(null);
               setReceiptsDefaultTab('receipts');
+              void syncCloudReceipts();
             }
           }}
           sale={selectedSaleForReceipts}

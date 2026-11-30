@@ -75,6 +75,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { Progress } from '@/components/ui/progress';
 import { ResellerControlPanel } from '@/components/dashboard/ResellerControlPanel';
+import { PendingCashInPanel, usePendingCashControl } from '@/components/dashboard/PendingCashInPanel';
 
 function getCanonicalModelName(rawModel: string | null | undefined): string {
   if (!rawModel) return 'OUTROS MODELOS';
@@ -151,10 +152,10 @@ function OwnerDashboardContent() {
   const { data: stores = [] } = useStores();
   const { data: employees = [] } = useEmployees();
 
-  // Abas Executivas: caixa | nfs | patio | revendedores | troca-estoque | vendedores | comprovantes | planilha
-  const [activeTab, setActiveTab] = useState<'caixa' | 'nfs' | 'patio' | 'revendedores' | 'troca-estoque' | 'vendedores' | 'comprovantes' | 'planilha'>(() => {
+  // Abas Executivas: caixa | a-receber | nfs | patio | revendedores | troca-estoque | vendedores | comprovantes | planilha
+  const [activeTab, setActiveTab] = useState<'caixa' | 'a-receber' | 'nfs' | 'patio' | 'revendedores' | 'troca-estoque' | 'vendedores' | 'comprovantes' | 'planilha'>(() => {
     const requested = new URLSearchParams(window.location.search).get('tab');
-    const valid = ['caixa', 'nfs', 'patio', 'revendedores', 'troca-estoque', 'vendedores', 'comprovantes', 'planilha'];
+    const valid = ['caixa', 'a-receber', 'nfs', 'patio', 'revendedores', 'troca-estoque', 'vendedores', 'comprovantes', 'planilha'];
     return (valid.includes(requested || '') ? requested : 'caixa') as any;
   });
 
@@ -220,6 +221,9 @@ function OwnerDashboardContent() {
       return true;
     });
   }, [sales, activeScopeKey, searchQuery, periodPreset, startDate, endDate]);
+
+  // Controle Executivo do que Ainda Não Entrou em Caixa
+  const pendingCash = usePendingCashControl(filteredSales, activeScopeKey, searchQuery);
 
   // Contadores e Totais Financeiros por Concessionária
   const { dealershipCounts, dealershipFinancials } = useMemo(() => {
@@ -783,16 +787,29 @@ function OwnerDashboardContent() {
         </div>
       </div>
 
-      {/* 3. NAVEGAÇÃO DE ABAS EXECUTIVAS (6 ABAS OPERACIONAIS LIMPAS) */}
+      {/* 3. NAVEGAÇÃO DE ABAS EXECUTIVAS (7 ABAS OPERACIONAIS LIMPAS) */}
       <Tabs value={activeTab} onValueChange={(v: any) => setActiveTab(v)} className="space-y-5">
         <div className="w-full overflow-x-auto pb-0.5 no-scrollbar">
-          <TabsList className="bg-muted/50 p-1 rounded-2xl border border-border/70 w-full grid grid-cols-3 sm:grid-cols-6 gap-1 h-auto">
+          <TabsList className="bg-muted/50 p-1 rounded-2xl border border-border/70 w-full grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-1 h-auto">
             <TabsTrigger
               value="caixa"
               className="rounded-xl text-xs font-semibold gap-1.5 py-2.5 px-3 data-[state=active]:bg-background data-[state=active]:text-foreground data-[state=active]:shadow-sm border border-transparent data-[state=active]:border-border/80 transition-all"
             >
               <DollarSign className="w-3.5 h-3.5 text-primary shrink-0" />
               <span className="truncate">Caixa &amp; Margens</span>
+            </TabsTrigger>
+
+            <TabsTrigger
+              value="a-receber"
+              className="rounded-xl text-xs font-semibold gap-1.5 py-2.5 px-3 data-[state=active]:bg-background data-[state=active]:text-amber-700 dark:data-[state=active]:text-amber-400 data-[state=active]:shadow-sm border border-transparent data-[state=active]:border-amber-500/35 transition-all"
+            >
+              <Clock className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+              <span className="truncate">Fora do Caixa</span>
+              {pendingCash.summary.pendingCount > 0 && (
+                <Badge className="ml-0.5 h-4 px-1.5 text-[10px] font-mono font-bold bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30 hover:bg-amber-500/20">
+                  {pendingCash.summary.pendingCount}
+                </Badge>
+              )}
             </TabsTrigger>
 
             <TabsTrigger
@@ -924,6 +941,58 @@ function OwnerDashboardContent() {
               </CardContent>
             </Card>
           </div>
+
+          {/* FAIXA RÁPIDA: O QUE AINDA NÃO ENTROU EM CAIXA */}
+          <Card
+            onClick={() => setActiveTab('a-receber')}
+            className="rounded-2xl border border-amber-500/35 bg-gradient-to-r from-amber-500/[0.08] via-card to-card shadow-xs hover:border-amber-500/60 transition-all cursor-pointer"
+          >
+            <CardContent className="p-3.5 sm:p-4 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-10 h-10 rounded-xl bg-amber-500/15 text-amber-600 dark:text-amber-400 flex items-center justify-center shrink-0">
+                  <Clock className="w-5 h-5" />
+                </div>
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-xs font-bold uppercase tracking-wider text-amber-700 dark:text-amber-400">
+                      Ainda Não Entrou em Caixa
+                    </span>
+                    <Badge variant="outline" className="text-[10px] font-mono font-bold bg-amber-500/10 text-amber-700 dark:text-amber-300 border-amber-500/30">
+                      {pendingCash.summary.pendingCount} {pendingCash.summary.pendingCount === 1 ? 'pendência' : 'pendências'}
+                    </Badge>
+                    {pendingCash.summary.overdueCount > 0 && (
+                      <Badge variant="outline" className="text-[10px] font-bold bg-rose-500/10 text-rose-600 dark:text-rose-400 border-rose-500/30 gap-1">
+                        <AlertTriangle className="w-3 h-3" />
+                        {pendingCash.summary.overdueCount} atrasada{pendingCash.summary.overdueCount > 1 ? 's' : ''}
+                      </Badge>
+                    )}
+                  </div>
+                  <p className="text-[11px] text-muted-foreground truncate">
+                    Financiamentos ({formatCurrencyBRL(pendingCash.summary.financingPending)}) • Cartão/Consórcio ({formatCurrencyBRL(pendingCash.summary.cardConsortiumBoletoPending)}) • Saldos/Avulsos ({formatCurrencyBRL(pendingCash.summary.manualPending)})
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-3 ml-auto">
+                <div className="text-right">
+                  <div className="text-lg sm:text-xl font-black font-mono tabular-nums text-amber-700 dark:text-amber-400 leading-none">
+                    {formatCurrencyBRL(pendingCash.summary.totalPendingAmount)}
+                  </div>
+                  <span className="text-[10px] text-muted-foreground">
+                    Já baixado: {formatCurrencyBRL(pendingCash.summary.totalReceivedAmount)}
+                  </span>
+                </div>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="h-8 text-xs font-semibold rounded-xl border-amber-500/40 text-amber-700 dark:text-amber-300 hover:bg-amber-500/10 gap-1"
+                >
+                  Controlar
+                  <ArrowUpRight className="w-3.5 h-3.5" />
+                </Button>
+              </div>
+            </CardContent>
+          </Card>
 
           {/* COMPOSIÇÃO DOS PAGAMENTOS COM BARRA PROPORCIONAL */}
           <Card className="rounded-2xl border shadow-xs bg-card">
@@ -1492,6 +1561,25 @@ function OwnerDashboardContent() {
               </div>
             </DialogContent>
           </Dialog>
+        </TabsContent>
+
+        {/* =================================================================== */}
+        {/* ABA 1B: CONTROLE DO QUE AINDA NÃO ENTROU EM CAIXA                   */}
+        {/* =================================================================== */}
+        <TabsContent value="a-receber" className="space-y-5 mt-0">
+          <PendingCashInPanel
+            items={pendingCash.items}
+            summary={pendingCash.summary}
+            stores={stores}
+            activeScopeKey={activeScopeKey}
+            isSyncing={pendingCash.isSyncing}
+            onSyncCloud={pendingCash.syncFromCloud}
+            onMarkReceived={pendingCash.markReceived}
+            onReopenItem={pendingCash.reopenItem}
+            onUpdateDetails={pendingCash.updateItemDetails}
+            onAddManualEntry={pendingCash.addManualEntry}
+            onDeleteManualEntry={pendingCash.deleteManualEntry}
+          />
         </TabsContent>
 
         {/* =================================================================== */}
