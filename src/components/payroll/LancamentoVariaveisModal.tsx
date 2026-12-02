@@ -1,29 +1,25 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   Save,
-  Clock,
-  AlertCircle,
-  X,
   Bike,
   Wrench,
   Trophy,
-  Receipt,
-  DollarSign,
   Plus,
   RefreshCw,
-  BookOpen,
-  StickyNote,
-  FileText,
   Trash2,
+  FileText,
+  Clock,
+  ChevronDown,
+  ChevronUp,
+  MinusCircle,
+  PlusCircle,
 } from 'lucide-react';
 import { Textarea } from '@/components/ui/textarea';
 import {
   EmpresaFolhaConfig,
   FaixaComissaoMoto,
   VariaveisFolhaEntrada,
-  TipoComissaoCatalogo,
   calcularFolhaFuncionario,
-  calcularInsalubridade,
 } from '@/lib/folhaCalculos';
 import { FuncionarioConcessionaria } from '@/hooks/useFolhaConcessionaria';
 import { Button } from '@/components/ui/button';
@@ -66,7 +62,25 @@ interface LancamentoVariaveisModalProps {
     bonusMeta?: number;
   };
   onSalvar: (variaveis: VariaveisFolhaEntrada) => Promise<void> | void;
+  onSalvarEAbrirHolerite?: (variaveis: VariaveisFolhaEntrada) => Promise<void> | void;
   onClose: () => void;
+}
+
+function parseNum(raw: string): number {
+  const cleaned = String(raw ?? '')
+    .replace(/[R$\s]/g, '')
+    .replace(',', '.');
+  const n = Number(cleaned);
+  return Number.isFinite(n) && n >= 0 ? n : 0;
+}
+
+function fmtMoney(v?: number): string {
+  return (Number(v) || 0).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+}
+
+function numToStr(v?: number): string {
+  const n = Number(v) || 0;
+  return n > 0 ? String(n).replace('.', ',') : '';
 }
 
 export default function LancamentoVariaveisModal(props: LancamentoVariaveisModalProps) {
@@ -82,9 +96,37 @@ function LancamentoVariaveisModalContent({
   empresa,
   vendasSistema,
   onSalvar,
+  onSalvarEAbrirHolerite,
   onClose,
 }: LancamentoVariaveisModalProps) {
   const regraDoCargo = empresa?.regrasPorCargo?.[funcionario.cargoId];
+  const cargoLower = (funcionario.cargo || '').toLowerCase();
+  const depLower = (funcionario.departamento || '').toLowerCase();
+
+  const isVendedorPlus =
+    funcionario.modeloComissaoVendedor === 'PLUS' ||
+    regraDoCargo?.modeloComissao === 'PLUS' ||
+    cargoLower.includes('+') ||
+    cargoLower.includes('plus');
+  const isPercentual =
+    (funcionario.modeloComissaoVendedor === 'PERCENTUAL' ||
+      regraDoCargo?.modeloComissao === 'PERCENTUAL') &&
+    Number(funcionario.commissionRate || regraDoCargo?.aliquotaPercentualVendas) > 0;
+  const isMecanico =
+    depLower === 'mecanica' ||
+    cargoLower.includes('mecân') ||
+    cargoLower.includes('mecan') ||
+    cargoLower.includes('oficin');
+  const isGerencia =
+    depLower === 'gerencia' ||
+    cargoLower.includes('gerent') ||
+    cargoLower.includes('diret') ||
+    cargoLower.includes('superv');
+  const isVendedor =
+    depLower === 'vendas' ||
+    isVendedorPlus ||
+    cargoLower.includes('vend') ||
+    cargoLower.includes('consultor');
 
   const valorPadraoMontagem =
     regraDoCargo?.valorPorMotoMontada ??
@@ -102,94 +144,179 @@ function LancamentoVariaveisModalContent({
     regraDoCargo?.valorMarketingProprioPorMoto ??
     empresa?.regrasComissoesCargos?.vendedorPlus?.valorMarketingProprio ??
     500;
-  const valorPadraoMotoParceiroUn =
-    regraDoCargo?.comissaoMotoParceiroPorUnidade ?? 150;
   const bonusMetaPadraoCargo =
     regraDoCargo?.bonusMetaAtingida ??
     empresa?.regrasComissoesCargos?.gerente?.bonusMetaGlobal ??
     0;
 
+  // Converte quaisquer proventos/descontos legados soltos para listas limpas sem perder dados
+  const initialProventosExtras = useMemo(() => {
+    const list: Array<{ id: string; nome: string; referencia: string; valorStr: string }> = [];
+    (variaveisIniciais?.comissoesDetalhadas || []).forEach((item, idx) => {
+      list.push({
+        id: item.id || `c-${idx}`,
+        nome: item.nome || '',
+        referencia: item.referencia || '',
+        valorStr: numToStr(item.valor),
+      });
+    });
+    if ((variaveisIniciais?.outrosProventos || 0) > 0) {
+      list.push({
+        id: 'legacy-outros-prov',
+        nome: variaveisIniciais?.outrosProventosDescricao || 'Outro Provento / Adicional',
+        referencia: 'Avulso',
+        valorStr: numToStr(variaveisIniciais?.outrosProventos),
+      });
+    }
+    if ((variaveisIniciais?.comissaoRetorno || 0) > 0) {
+      list.push({
+        id: 'legacy-retorno',
+        nome: variaveisIniciais?.retornoDescricao || 'Retorno Bancário / F&I',
+        referencia: 'F&I',
+        valorStr: numToStr(variaveisIniciais?.comissaoRetorno),
+      });
+    }
+    if ((variaveisIniciais?.comissaoMotoParceiro || 0) > 0) {
+      list.push({
+        id: 'legacy-parceiro',
+        nome: variaveisIniciais?.motoParceiroDescricao || 'Comissão Moto Parceiro',
+        referencia: variaveisIniciais?.motoParceiroQtd ? `${variaveisIniciais.motoParceiroQtd} un` : 'Parceiro',
+        valorStr: numToStr(variaveisIniciais?.comissaoMotoParceiro),
+      });
+    }
+    if ((variaveisIniciais?.reembolsoDespesas || 0) > 0) {
+      list.push({
+        id: 'legacy-reembolso',
+        nome: variaveisIniciais?.reembolsoDespesasDescricao || 'Reembolso de Despesas',
+        referencia: 'Reembolso',
+        valorStr: numToStr(variaveisIniciais?.reembolsoDespesas),
+      });
+    }
+    if ((variaveisIniciais?.gastosDiversos || 0) > 0) {
+      list.push({
+        id: 'legacy-gastos',
+        nome: variaveisIniciais?.gastosDiversosDescricao || 'Gastos com a Loja',
+        referencia: 'Operacional',
+        valorStr: numToStr(variaveisIniciais?.gastosDiversos),
+      });
+    }
+    if ((variaveisIniciais?.comissaoServicos || 0) > 0) {
+      list.push({
+        id: 'legacy-servicos',
+        nome: 'Comissão Serviços / Oficina',
+        referencia: 'Serviços',
+        valorStr: numToStr(variaveisIniciais?.comissaoServicos),
+      });
+    }
+    if ((variaveisIniciais?.comissaoTreinamento || 0) > 0) {
+      list.push({
+        id: 'legacy-treinamento',
+        nome: variaveisIniciais?.comissaoTreinamentoDescricao || 'Treinamento / Capacitação',
+        referencia: 'Extra',
+        valorStr: numToStr(variaveisIniciais?.comissaoTreinamento),
+      });
+    }
+    if ((variaveisIniciais?.comissaoGeral || 0) > 0 && !isGerencia) {
+      list.push({
+        id: 'legacy-geral',
+        nome: variaveisIniciais?.descricaoComissaoGeral || 'Comissão Extra',
+        referencia: 'Comissão',
+        valorStr: numToStr(variaveisIniciais?.comissaoGeral),
+      });
+    }
+    return list;
+  }, []);
+
+  const initialDescontosExtras = useMemo(() => {
+    const list: Array<{ id: string; nome: string; valorStr: string }> = [];
+    (variaveisIniciais?.descontosDetalhados || []).forEach((item, idx) => {
+      list.push({
+        id: item.id || `d-${idx}`,
+        nome: item.nome || '',
+        valorStr: numToStr(item.valor),
+      });
+    });
+    if ((variaveisIniciais?.outrosDescontos || 0) > 0) {
+      list.push({
+        id: 'legacy-outros-desc',
+        nome: variaveisIniciais?.outrosDescontosDescricao || 'Adiantamento / Desconto',
+        valorStr: numToStr(variaveisIniciais?.outrosDescontos),
+      });
+    }
+    return list;
+  }, []);
+
   const [salvando, setSalvando] = useState(false);
-  const [form, setForm] = useState<VariaveisFolhaEntrada>({
-    motosVendidas: variaveisIniciais?.motosVendidas ?? 0,
-    motosMarketingLoja: variaveisIniciais?.motosMarketingLoja ?? 0,
-    motosMarketingProprio: variaveisIniciais?.motosMarketingProprio ?? 0,
-    valorMarketingProprio:
-      variaveisIniciais?.valorMarketingProprio ?? valorPadraoMktProprio,
-    vendasTotalReais: variaveisIniciais?.vendasTotalReais ?? vendasSistema?.valorTotalVendido ?? 0,
-    motosMontadas: variaveisIniciais?.motosMontadas ?? 0,
-    valorPorMontagem:
-      variaveisIniciais?.valorPorMontagem !== undefined
-        ? variaveisIniciais.valorPorMontagem
-        : valorPadraoMontagem,
-    revisoesExecutadas: variaveisIniciais?.revisoesExecutadas ?? 0,
-    valorPorRevisao:
-      variaveisIniciais?.valorPorRevisao !== undefined
-        ? variaveisIniciais.valorPorRevisao
-        : valorPadraoRevisao,
-    comissaoServicos: variaveisIniciais?.comissaoServicos ?? 0,
-    comissaoGeral: variaveisIniciais?.comissaoGeral ?? 0,
-    descricaoComissaoGeral: variaveisIniciais?.descricaoComissaoGeral ?? '',
-    comissoesDetalhadas: variaveisIniciais?.comissoesDetalhadas ?? [],
-    cadernoAnotacoes: variaveisIniciais?.cadernoAnotacoes ?? '',
-    horas50: variaveisIniciais?.horas50 ?? 0,
-    horas100: variaveisIniciais?.horas100 ?? 0,
-    horasNoturnas: variaveisIniciais?.horasNoturnas ?? 0,
-    diasUteis: variaveisIniciais?.diasUteis ?? 25,
-    domingosEFeriados: variaveisIniciais?.domingosEFeriados ?? 5,
-    faltasDias: variaveisIniciais?.faltasDias ?? 0,
-    atrasosMinutos: variaveisIniciais?.atrasosMinutos ?? 0,
-    outrosProventos: variaveisIniciais?.outrosProventos ?? 0,
-    outrosProventosDescricao: variaveisIniciais?.outrosProventosDescricao ?? '',
-    ajudaDeCusto:
+
+  // Campos principais em string para nunca travar no "0" ao apagar
+  const [motosLojaStr, setMotosLojaStr] = useState(
+    numToStr(variaveisIniciais?.motosMarketingLoja ?? (isVendedorPlus ? 0 : variaveisIniciais?.motosVendidas))
+  );
+  const [motosProprioStr, setMotosProprioStr] = useState(numToStr(variaveisIniciais?.motosMarketingProprio));
+  const [valorMktProprioStr, setValorMktProprioStr] = useState(
+    numToStr(variaveisIniciais?.valorMarketingProprio ?? valorPadraoMktProprio)
+  );
+  const [vendasTotalStr, setVendasTotalStr] = useState(
+    numToStr(variaveisIniciais?.vendasTotalReais ?? vendasSistema?.valorTotalVendido)
+  );
+
+  // Oficina
+  const [motosMontadasStr, setMotosMontadasStr] = useState(numToStr(variaveisIniciais?.motosMontadas));
+  const [valorMontagemStr, setValorMontagemStr] = useState(
+    numToStr(variaveisIniciais?.valorPorMontagem !== undefined ? variaveisIniciais.valorPorMontagem : valorPadraoMontagem)
+  );
+  const [revisoesStr, setRevisoesStr] = useState(numToStr(variaveisIniciais?.revisoesExecutadas));
+  const [valorRevisaoStr, setValorRevisaoStr] = useState(
+    numToStr(variaveisIniciais?.valorPorRevisao !== undefined ? variaveisIniciais.valorPorRevisao : valorPadraoRevisao)
+  );
+
+  // Gerência
+  const [motosLojaGerenteStr, setMotosLojaGerenteStr] = useState(numToStr(variaveisIniciais?.motosLojaGerente));
+  const [valorGerenteMotoStr, setValorGerenteMotoStr] = useState(
+    numToStr(variaveisIniciais?.valorComissaoGerentePorMoto ?? valorPadraoGerentePorMoto)
+  );
+
+  // Bônus e Ajuda de Custo
+  const [bonusMetaStr, setBonusMetaStr] = useState(
+    numToStr(
+      variaveisIniciais?.bonusMetaBatida ??
+        variaveisIniciais?.bonusMetas ??
+        (vendasSistema?.bateuMeta ? vendasSistema.bonusMeta || bonusMetaPadraoCargo : 0)
+    )
+  );
+  const [ajudaCustoStr, setAjudaCustoStr] = useState(
+    numToStr(
       variaveisIniciais?.ajudaDeCusto !== undefined
         ? variaveisIniciais.ajudaDeCusto
-        : (regraDoCargo?.ajudaDeCustoIsentaPadrao ?? 0),
-    ajudaDeCustoDescricao: variaveisIniciais?.ajudaDeCustoDescricao ?? '',
-    reembolsoDespesas: variaveisIniciais?.reembolsoDespesas ?? 0,
-    reembolsoDespesasDescricao: variaveisIniciais?.reembolsoDespesasDescricao ?? '',
-    gastosDiversos: variaveisIniciais?.gastosDiversos ?? 0,
-    gastosDiversosDescricao: variaveisIniciais?.gastosDiversosDescricao ?? '',
-    comissaoMotoParceiro: variaveisIniciais?.comissaoMotoParceiro ?? 0,
-    motoParceiroQtd: variaveisIniciais?.motoParceiroQtd ?? 0,
-    motoParceiroDescricao: variaveisIniciais?.motoParceiroDescricao ?? '',
-    comissaoRetorno: variaveisIniciais?.comissaoRetorno ?? 0,
-    retornoDescricao: variaveisIniciais?.retornoDescricao ?? '',
-    outrosDescontos: variaveisIniciais?.outrosDescontos ?? 0,
-    outrosDescontosDescricao: variaveisIniciais?.outrosDescontosDescricao ?? '',
-    pensaoAlimenticia: variaveisIniciais?.pensaoAlimenticia ?? 0,
-    motosLojaGerente: variaveisIniciais?.motosLojaGerente ?? 0,
-    valorComissaoGerentePorMoto:
-      variaveisIniciais?.valorComissaoGerentePorMoto ?? valorPadraoGerentePorMoto,
-    comissaoTreinamento: variaveisIniciais?.comissaoTreinamento ?? 0,
-    comissaoTreinamentoDescricao: variaveisIniciais?.comissaoTreinamentoDescricao ?? '',
-    bonusMetaBatida:
-      variaveisIniciais?.bonusMetaBatida ??
-      variaveisIniciais?.bonusMetas ??
-      (vendasSistema?.bateuMeta ? vendasSistema.bonusMeta || bonusMetaPadraoCargo : 0),
-    bonusMetas:
-      variaveisIniciais?.bonusMetas ??
-      variaveisIniciais?.bonusMetaBatida ??
-      (vendasSistema?.bateuMeta ? vendasSistema.bonusMeta || bonusMetaPadraoCargo : 0),
-  });
+        : (regraDoCargo?.ajudaDeCustoIsentaPadrao ?? 0)
+    )
+  );
 
-  const cargoLower = (funcionario.cargo || '').toLowerCase();
-  const depLower = (funcionario.departamento || '').toLowerCase();
-  const isVendedorPlus =
-    funcionario.modeloComissaoVendedor === 'PLUS' ||
-    regraDoCargo?.modeloComissao === 'PLUS' ||
-    cargoLower.includes('+') ||
-    cargoLower.includes('plus');
-  const isPercentual =
-    (funcionario.modeloComissaoVendedor === 'PERCENTUAL' ||
-      regraDoCargo?.modeloComissao === 'PERCENTUAL') &&
-    Number(funcionario.commissionRate || regraDoCargo?.aliquotaPercentualVendas) > 0;
+  // Ponto / Extras (recolhido por padrão se tudo for zero)
+  const [faltasDiasStr, setFaltasDiasStr] = useState(numToStr(variaveisIniciais?.faltasDias));
+  const [atrasosMinStr, setAtrasosMinStr] = useState(numToStr(variaveisIniciais?.atrasosMinutos));
+  const [horas50Str, setHoras50Str] = useState(numToStr(variaveisIniciais?.horas50));
+  const [horas100Str, setHoras100Str] = useState(numToStr(variaveisIniciais?.horas100));
+  const [pensaoStr, setPensaoStr] = useState(numToStr(variaveisIniciais?.pensaoAlimenticia));
+  const [showPontoExtras, setShowPontoExtras] = useState(
+    Boolean(
+      (variaveisIniciais?.faltasDias || 0) > 0 ||
+        (variaveisIniciais?.atrasosMinutos || 0) > 0 ||
+        (variaveisIniciais?.horas50 || 0) > 0 ||
+        (variaveisIniciais?.horas100 || 0) > 0 ||
+        (variaveisIniciais?.pensaoAlimenticia || 0) > 0
+    )
+  );
+
+  // Listas dinâmicas limpas
+  const [proventosExtras, setProventosExtras] = useState(initialProventosExtras);
+  const [descontosExtras, setDescontosExtras] = useState(initialDescontosExtras);
+  const [anotacoes, setAnotacoes] = useState(variaveisIniciais?.cadernoAnotacoes || '');
 
   const tabelaParaCalculo =
     regraDoCargo?.faixasMotos && regraDoCargo.faixasMotos.length > 0
       ? regraDoCargo.faixasMotos
-      : isVendedorPlus &&
-          empresa?.regrasComissoesCargos?.vendedorPlus?.faixasMarketingLoja?.length > 0
+      : isVendedorPlus && empresa?.regrasComissoesCargos?.vendedorPlus?.faixasMarketingLoja?.length > 0
         ? empresa.regrasComissoesCargos.vendedorPlus.faixasMarketingLoja
         : regrasComissao && regrasComissao.length > 0
           ? regrasComissao
@@ -201,1176 +328,626 @@ function LancamentoVariaveisModalContent({
               { de: 61, ate: 9999, valorPorMoto: 200 },
             ];
 
-  const qtdMotosLoja = Number(form.motosMarketingLoja) || 0;
-  const qtdMotosProprio = Number(form.motosMarketingProprio) || 0;
-  const valorUnitProprio = Number(form.valorMarketingProprio) || 500;
+  const payloadAtual = useMemo<VariaveisFolhaEntrada>(() => {
+    const mLoja = Math.floor(parseNum(motosLojaStr));
+    const mProp = Math.floor(parseNum(motosProprioStr));
+    const mGerente = Math.floor(parseNum(motosLojaGerenteStr));
+    const vGerente = parseNum(valorGerenteMotoStr);
+    const bonus = parseNum(bonusMetaStr);
 
-  const qtdMotos =
-    isVendedorPlus && (qtdMotosLoja > 0 || qtdMotosProprio > 0)
-      ? qtdMotosLoja + qtdMotosProprio
-      : Number(form.motosVendidas) || 0;
+    return {
+      motosVendidas: isVendedorPlus ? mLoja + mProp : mLoja,
+      motosMarketingLoja: isVendedorPlus ? mLoja : 0,
+      motosMarketingProprio: isVendedorPlus ? mProp : 0,
+      valorMarketingProprio: parseNum(valorMktProprioStr) || valorPadraoMktProprio,
+      vendasTotalReais: parseNum(vendasTotalStr),
+      motosMontadas: Math.floor(parseNum(motosMontadasStr)),
+      valorPorMontagem: parseNum(valorMontagemStr),
+      revisoesExecutadas: Math.floor(parseNum(revisoesStr)),
+      valorPorRevisao: parseNum(valorRevisaoStr),
+      motosLojaGerente: mGerente,
+      valorComissaoGerentePorMoto: vGerente,
+      comissaoGeral: isGerencia && mGerente > 0 ? +(mGerente * vGerente).toFixed(2) : 0,
+      descricaoComissaoGeral: isGerencia && mGerente > 0 ? `Volume Loja (${mGerente} motos x R$ ${vGerente})` : '',
+      bonusMetaBatida: bonus,
+      bonusMetas: bonus,
+      ajudaDeCusto: parseNum(ajudaCustoStr),
+      ajudaDeCustoDescricao: '',
+      // Zera campos legados que já foram migrados para as listas limpas (evita duplicidade!)
+      outrosProventos: 0,
+      outrosProventosDescricao: '',
+      comissaoRetorno: 0,
+      comissaoMotoParceiro: 0,
+      reembolsoDespesas: 0,
+      gastosDiversos: 0,
+      comissaoServicos: 0,
+      comissaoTreinamento: 0,
+      outrosDescontos: 0,
+      outrosDescontosDescricao: '',
+      comissoesDetalhadas: proventosExtras
+        .filter((i) => parseNum(i.valorStr) > 0)
+        .map((i) => ({
+          id: i.id,
+          nome: i.nome.trim() || 'Provento Extra',
+          tipo: 'VALOR_FIXO',
+          referencia: i.referencia.trim() || 'Extra',
+          valor: parseNum(i.valorStr),
+        })),
+      descontosDetalhados: descontosExtras
+        .filter((i) => parseNum(i.valorStr) > 0)
+        .map((i) => ({
+          id: i.id,
+          nome: i.nome.trim() || 'Desconto / Vale',
+          valor: parseNum(i.valorStr),
+        })),
+      faltasDias: parseNum(faltasDiasStr),
+      atrasosMinutos: parseNum(atrasosMinStr),
+      horas50: parseNum(horas50Str),
+      horas100: parseNum(horas100Str),
+      horasNoturnas: 0,
+      diasUteis: variaveisIniciais?.diasUteis ?? 25,
+      domingosEFeriados: variaveisIniciais?.domingosEFeriados ?? 5,
+      pensaoAlimenticia: parseNum(pensaoStr),
+      cadernoAnotacoes: anotacoes.trim(),
+    };
+  }, [
+    motosLojaStr,
+    motosProprioStr,
+    valorMktProprioStr,
+    vendasTotalStr,
+    motosMontadasStr,
+    valorMontagemStr,
+    revisoesStr,
+    valorRevisaoStr,
+    motosLojaGerenteStr,
+    valorGerenteMotoStr,
+    bonusMetaStr,
+    ajudaCustoStr,
+    proventosExtras,
+    descontosExtras,
+    faltasDiasStr,
+    atrasosMinStr,
+    horas50Str,
+    horas100Str,
+    pensaoStr,
+    anotacoes,
+    isVendedorPlus,
+    isGerencia,
+    valorPadraoMktProprio,
+    variaveisIniciais?.diasUteis,
+    variaveisIniciais?.domingosEFeriados,
+  ]);
 
-  const qtdMotosCalculoFaixa =
-    isVendedorPlus && (qtdMotosLoja > 0 || qtdMotosProprio > 0) ? qtdMotosLoja : qtdMotos;
-  let faixaEncontrada = tabelaParaCalculo.find(
-    (r) => qtdMotosCalculoFaixa >= r.de && qtdMotosCalculoFaixa <= r.ate,
+  // Prévia 100% idêntica ao cálculo oficial do holerite
+  const previewFolha = useMemo(
+    () =>
+      calcularFolhaFuncionario({
+        funcionario: { ...funcionario, regimeEmpresa: empresa?.regimeTributario },
+        mesReferencia,
+        regrasComissao: tabelaParaCalculo,
+        ...payloadAtual,
+        optanteVT: Boolean(funcionario.optanteVT),
+        custoValeTransporte: Number(funcionario.custoPassagemMensal) || 0,
+        descontoValeRefeicao: Number(funcionario.descontoValeRefeicao) || 0,
+        descontoPlanoSaude: Number(funcionario.descontoPlanoSaude) || 0,
+      }),
+    [funcionario, empresa?.regimeTributario, mesReferencia, tabelaParaCalculo, payloadAtual]
   );
-  if (!faixaEncontrada && qtdMotosCalculoFaixa > 0) {
-    faixaEncontrada = tabelaParaCalculo[tabelaParaCalculo.length - 1];
-  }
-  const valorUnitario = faixaEncontrada ? faixaEncontrada.valorPorMoto : 0;
 
-  const comissaoMotosLojaPrevia = isPercentual
-    ? +(((Number(form.vendasTotalReais) || 0) * Number(funcionario.commissionRate)) / 100).toFixed(
-        2,
-      )
-    : qtdMotosCalculoFaixa * valorUnitario;
-  const comissaoMotosProprioPrevia =
-    !isPercentual && isVendedorPlus ? qtdMotosProprio * valorUnitProprio : 0;
-  const comissaoMotosPrevia = comissaoMotosLojaPrevia + comissaoMotosProprioPrevia;
-
-  const qtdMontagens = Number(form.motosMontadas) || 0;
-  const valorUnitMontagem = Number(form.valorPorMontagem) || 0;
-  const comissaoMontagemPrevia = qtdMontagens * valorUnitMontagem;
-
-  const qtdRevisoes = Number(form.revisoesExecutadas) || 0;
-  const valorUnitRevisao = Number(form.valorPorRevisao) || 0;
-  const comissaoRevisoesPrevia = qtdRevisoes * valorUnitRevisao;
-
-  const comissaoServicosPrevia = Number(form.comissaoServicos) || 0;
-  const comissaoGeralPrevia = Number(form.comissaoGeral) || 0;
-  const bonusMetaPrevia = Number(form.bonusMetaBatida ?? form.bonusMetas) || 0;
-  const comissaoMotoParceiroPrevia = Number(form.comissaoMotoParceiro) || 0;
-  const comissaoRetornoPrevia = Number(form.comissaoRetorno) || 0;
-  const totalComissoesCustomPrevia = (form.comissoesDetalhadas || []).reduce(
-    (acc, c) => acc + (Number(c.valor) || 0),
-    0,
-  );
-  const comissaoTreinamentoPrevia = Number(form.comissaoTreinamento) || 0;
-
-  const totalTodasComissoes =
-    comissaoMotosPrevia +
-    comissaoMontagemPrevia +
-    comissaoRevisoesPrevia +
-    comissaoServicosPrevia +
-    comissaoGeralPrevia +
-    bonusMetaPrevia +
-    comissaoMotoParceiroPrevia +
-    comissaoRetornoPrevia +
-    totalComissoesCustomPrevia +
-    comissaoTreinamentoPrevia;
-
-  const pagarDSR = Number(funcionario.pagarDSRComissao) === 1;
-  const dsrComissaoPrevia =
-    pagarDSR && (form.diasUteis || 25) > 0
-      ? +((totalTodasComissoes / (form.diasUteis || 25)) * (form.domingosEFeriados || 5)).toFixed(2)
-      : 0;
-
-  const handlePuxarVendasDoSistema = () => {
+  const handlePuxarVendas = () => {
     if (!vendasSistema) return;
     if (isVendedorPlus) {
-      setForm((prev) => ({
-        ...prev,
-        motosMarketingLoja: vendasSistema.motosMarketingLoja,
-        motosMarketingProprio: vendasSistema.motosMarketingProprio,
-        motosVendidas: vendasSistema.motosMarketingLoja + vendasSistema.motosMarketingProprio,
-        vendasTotalReais: vendasSistema.valorTotalVendido,
-        comissaoRetorno:
-          (vendasSistema.comissaoRetorno || 0) > 0
-            ? vendasSistema.comissaoRetorno!
-            : prev.comissaoRetorno,
-        comissaoMotoParceiro:
-          (vendasSistema.comissaoMotoParceiro || 0) > 0
-            ? vendasSistema.comissaoMotoParceiro!
-            : prev.comissaoMotoParceiro,
-        motoParceiroQtd:
-          (vendasSistema.motoParceiroQtd || 0) > 0
-            ? vendasSistema.motoParceiroQtd!
-            : prev.motoParceiroQtd,
-        comissoesDetalhadas:
-          vendasSistema.comissoesCatalogo && vendasSistema.comissoesCatalogo.length > 0
-            ? vendasSistema.comissoesCatalogo
-            : prev.comissoesDetalhadas,
-        bonusMetaBatida: vendasSistema.bateuMeta ? vendasSistema.bonusMeta : prev.bonusMetaBatida,
-        bonusMetas: vendasSistema.bateuMeta ? vendasSistema.bonusMeta : prev.bonusMetas,
-      }));
-    } else {
-      const totalVendas = vendasSistema.totalContratos || vendasSistema.motosVendidas;
-      const valorGerente = Number(form.valorComissaoGerentePorMoto) || valorPadraoGerentePorMoto;
-      setForm((prev) => ({
-        ...prev,
-        motosVendidas: totalVendas,
-        motosMontadas:
-          (vendasSistema.motosMontadas || 0) > 0
-            ? vendasSistema.motosMontadas!
-            : prev.motosMontadas,
-        motosLojaGerente: vendasSistema.motosLojaGerente,
-        comissaoGeral:
-          funcionario.departamento === 'GERENCIA'
-            ? +(vendasSistema.motosLojaGerente * valorGerente).toFixed(2)
-            : prev.comissaoGeral,
-        vendasTotalReais: vendasSistema.valorTotalVendido,
-        comissaoRetorno:
-          (vendasSistema.comissaoRetorno || 0) > 0
-            ? vendasSistema.comissaoRetorno!
-            : prev.comissaoRetorno,
-        comissaoMotoParceiro:
-          (vendasSistema.comissaoMotoParceiro || 0) > 0
-            ? vendasSistema.comissaoMotoParceiro!
-            : prev.comissaoMotoParceiro,
-        motoParceiroQtd:
-          (vendasSistema.motoParceiroQtd || 0) > 0
-            ? vendasSistema.motoParceiroQtd!
-            : prev.motoParceiroQtd,
-        comissoesDetalhadas:
-          vendasSistema.comissoesCatalogo && vendasSistema.comissoesCatalogo.length > 0
-            ? vendasSistema.comissoesCatalogo
-            : prev.comissoesDetalhadas,
-        bonusMetaBatida: vendasSistema.bateuMeta ? vendasSistema.bonusMeta : prev.bonusMetaBatida,
-        bonusMetas: vendasSistema.bateuMeta ? vendasSistema.bonusMeta : prev.bonusMetas,
-      }));
+      setMotosLojaStr(numToStr(vendasSistema.motosMarketingLoja));
+      setMotosProprioStr(numToStr(vendasSistema.motosMarketingProprio));
+    } else if (isVendedor) {
+      setMotosLojaStr(numToStr(vendasSistema.totalContratos || vendasSistema.motosVendidas));
+    }
+    if (vendasSistema.valorTotalVendido > 0) {
+      setVendasTotalStr(numToStr(vendasSistema.valorTotalVendido));
+    }
+    if (isMecanico && (vendasSistema.motosMontadas || 0) > 0) {
+      setMotosMontadasStr(numToStr(vendasSistema.motosMontadas));
+    }
+    if (isGerencia && (vendasSistema.motosLojaGerente || 0) > 0) {
+      setMotosLojaGerenteStr(numToStr(vendasSistema.motosLojaGerente));
+    }
+    if (vendasSistema.bateuMeta && (vendasSistema.bonusMeta || 0) > 0) {
+      setBonusMetaStr(numToStr(vendasSistema.bonusMeta));
     }
   };
 
-  const handleAdicionarComissaoDoCatalogo = (tipoCatalogo: TipoComissaoCatalogo) => {
-    const nova = {
-      id: Date.now().toString(),
-      nome: tipoCatalogo.nome,
-      tipo: tipoCatalogo.tipo,
-      referencia:
-        tipoCatalogo.tipo === 'POR_UNIDADE'
-          ? `1 un x R$ ${tipoCatalogo.valorPadrao}`
-          : tipoCatalogo.tipo === 'PERCENTUAL'
-            ? `${tipoCatalogo.valorPadrao}%`
-            : '1 un',
-      valor: tipoCatalogo.valorPadrao || 0,
-      observacao: '',
-    };
-    setForm({
-      ...form,
-      comissoesDetalhadas: [...(form.comissoesDetalhadas || []), nova],
-    });
-  };
-
-  const handleAdicionarItemLivre = () => {
-    const nova = {
-      id: Date.now().toString(),
-      nome: '',
-      tipo: 'VALOR_FIXO',
-      referencia: '1 un',
-      valor: 0,
-      observacao: '',
-    };
-    setForm({
-      ...form,
-      comissoesDetalhadas: [...(form.comissoesDetalhadas || []), nova],
-    });
-  };
-
-  const handleRemoverComissaoCustom = (index: number) => {
-    const novas = (form.comissoesDetalhadas || []).filter((_, idx) => idx !== index);
-    setForm({ ...form, comissoesDetalhadas: novas });
-  };
-
-  const handleAlterarComissaoCustom = (index: number, campo: string, val: any) => {
-    const novas = [...(form.comissoesDetalhadas || [])];
-    novas[index] = { ...novas[index], [campo]: campo === 'valor' ? Number(val) : val };
-    setForm({ ...form, comissoesDetalhadas: novas });
-  };
-
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleSalvarClick = async (abrirHolerite: boolean) => {
     setSalvando(true);
     try {
-      await onSalvar(form);
+      if (abrirHolerite && onSalvarEAbrirHolerite) {
+        await onSalvarEAbrirHolerite(payloadAtual);
+      } else {
+        await onSalvar(payloadAtual);
+      }
       onClose();
     } finally {
       setSalvando(false);
     }
   };
 
-  const isMecanico =
-    depLower === 'mecanica' ||
-    cargoLower.includes('mecân') ||
-    cargoLower.includes('mecan') ||
-    cargoLower.includes('oficin');
-  const isVendedor =
-    depLower === 'vendas' ||
-    cargoLower.includes('vend') ||
-    cargoLower.includes('comerc') ||
-    cargoLower.includes('consultor');
-  const isAdministrativo =
-    depLower === 'administrativo' ||
-    cargoLower.includes('admin') ||
-    cargoLower.includes('financ') ||
-    cargoLower.includes('caixa');
-  const isGerencia =
-    depLower === 'gerencia' ||
-    cargoLower.includes('gerent') ||
-    cargoLower.includes('diret') ||
-    cargoLower.includes('superv');
-
-  const getInitialCargoTab = () => {
-    if (isVendedorPlus) return 'VENDEDOR_PLUS';
-    if (isVendedor) return 'VENDAS';
-    if (isMecanico) return 'MECANICA';
-    if (isAdministrativo) return 'ADMINISTRATIVO';
-    if (isGerencia) return 'GERENCIA';
-    return 'TODOS';
-  };
-
-  const [cargoTab, setCargoTab] = useState(getInitialCargoTab);
-
-  const catalogoEmpresa = empresa?.tiposComissoesLoja || [];
-  const catalogoFiltrado = catalogoEmpresa.filter((item) => {
-    if (!item.setor || item.setor === 'TODOS') return true;
-    return item.setor === funcionario.departamento;
-  });
-
-  const formatMoney = (v: number) =>
-    (Number(v) || 0).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
-
-  const adicionalInsalubridade = calcularInsalubridade(funcionario.grauInsalubridade || 'NENHUM');
-
-  const previewFolha = calcularFolhaFuncionario({
-    funcionario: { ...funcionario, regimeEmpresa: empresa?.regimeTributario },
-    mesReferencia,
-    regrasComissao: tabelaParaCalculo,
-    ...form,
-    optanteVT: Boolean(funcionario.optanteVT),
-    custoValeTransporte: Number(funcionario.custoPassagemMensal) || 0,
-    descontoValeRefeicao: Number(funcionario.descontoValeRefeicao) || 0,
-    descontoPlanoSaude: Number(funcionario.descontoPlanoSaude) || 0,
-  });
-
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
-      <DialogContent className="max-w-3xl max-h-[92vh] overflow-hidden flex flex-col p-0 gap-0 bg-card border-border/80">
-        <DialogHeader className="px-6 py-4 border-b border-border/60 shrink-0">
-          <div className="flex items-center justify-between gap-4 pr-6">
+      <DialogContent className="w-[95vw] sm:max-w-2xl max-h-[92vh] overflow-hidden flex flex-col p-0 gap-0 bg-card border-border/80 rounded-2xl">
+        {/* CABEÇALHO + RESUMO AO VIVO */}
+        <DialogHeader className="px-5 pt-4 pb-3 border-b border-border/60 shrink-0 space-y-3">
+          <div className="flex items-start justify-between gap-3 pr-7">
             <div>
-              <DialogTitle className="text-base font-display font-semibold tracking-tight text-foreground">
-                Lançamento de Variáveis e Comissões
+              <DialogTitle className="text-base font-bold text-foreground">
+                Montar Contracheque — {funcionario.nome}
               </DialogTitle>
               <p className="text-xs text-muted-foreground mt-0.5">
-                {funcionario.nome} • <span className="font-medium text-foreground">{funcionario.cargo}</span> ({funcionario.departamento}) • Competência <span className="font-mono font-medium text-foreground">{mesReferencia}</span>
+                {funcionario.cargo} • {funcionario.tipoContrato || 'CLT'} • Competência{' '}
+                <strong className="font-mono text-foreground">{mesReferencia}</strong>
               </p>
             </div>
-            <div className="flex items-center gap-1.5 flex-wrap shrink-0">
-              <Badge variant="outline" className="text-[11px] font-mono">
-                Base: {formatMoney(funcionario.salarioBase)}
-              </Badge>
-              {adicionalInsalubridade > 0 && (
-                <Badge variant="outline" className="text-[11px] font-mono border-amber-500/40 text-amber-600 dark:text-amber-400 bg-amber-500/10">
-                  Insalubridade ({funcionario.grauInsalubridade}): +{formatMoney(adicionalInsalubridade)}
-                </Badge>
-              )}
+            {vendasSistema && (vendasSistema.totalContratos > 0 || (vendasSistema.motosMontadas || 0) > 0 || vendasSistema.motosLojaGerente > 0) && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={handlePuxarVendas}
+                className="h-7 text-[11px] gap-1.5 rounded-lg shrink-0"
+              >
+                <RefreshCw className="w-3 h-3" />
+                Puxar Vendas ({vendasSistema.totalContratos || vendasSistema.motosLojaGerente || vendasSistema.motosMontadas})
+              </Button>
+            )}
+          </div>
+
+          {/* Barra Ao Vivo de Totais */}
+          <div className="grid grid-cols-4 gap-2 text-center">
+            <div className="rounded-xl bg-muted/40 border border-border/60 py-1.5 px-2">
+              <span className="block text-[9.5px] uppercase font-bold text-muted-foreground">Salário Base</span>
+              <span className="font-mono text-xs font-bold text-foreground">{fmtMoney(previewFolha.salarioBase)}</span>
+            </div>
+            <div className="rounded-xl bg-emerald-500/10 border border-emerald-500/25 py-1.5 px-2">
+              <span className="block text-[9.5px] uppercase font-bold text-emerald-700 dark:text-emerald-400">Proventos</span>
+              <span className="font-mono text-xs font-bold text-emerald-700 dark:text-emerald-400">
+                {fmtMoney(previewFolha.totalProventos)}
+              </span>
+            </div>
+            <div className="rounded-xl bg-rose-500/10 border border-rose-500/25 py-1.5 px-2">
+              <span className="block text-[9.5px] uppercase font-bold text-rose-700 dark:text-rose-400">Descontos</span>
+              <span className="font-mono text-xs font-bold text-rose-700 dark:text-rose-400">
+                - {fmtMoney(previewFolha.totalDescontos)}
+              </span>
+            </div>
+            <div className="rounded-xl bg-primary text-primary-foreground py-1.5 px-2 shadow-xs">
+              <span className="block text-[9.5px] uppercase font-bold opacity-85">Líquido</span>
+              <span className="font-mono text-xs sm:text-sm font-black">
+                {fmtMoney(previewFolha.salarioLiquido)}
+              </span>
             </div>
           </div>
         </DialogHeader>
 
-        <form onSubmit={handleSubmit} className="flex flex-col flex-1 overflow-hidden">
-          <div className="p-6 space-y-6 overflow-y-auto flex-1">
-            {/* BARRA DE SINCRONIZAÇÃO COM VENDAS DO SISTEMA */}
-            {vendasSistema && (
-              <div className="rounded-lg border border-border/70 bg-muted/20 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                <div className="space-y-0.5">
-                  <div className="text-xs font-semibold text-foreground flex items-center gap-1.5">
-                    Dados apurados automaticamente nas vendas ({mesReferencia})
+        {/* CORPO SIMPLES EM 3 BLOCOS */}
+        <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
+          {/* BLOCO 1: COMISSÃO DO CARGO + BÔNUS + AJUDA DE CUSTO */}
+          <div className="rounded-xl border border-border/70 bg-muted/15 p-3.5 space-y-3">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-bold uppercase tracking-wider text-foreground flex items-center gap-1.5">
+                {isMecanico ? <Wrench className="w-3.5 h-3.5 text-primary" /> : isGerencia ? <Trophy className="w-3.5 h-3.5 text-primary" /> : <Bike className="w-3.5 h-3.5 text-primary" />}
+                Produtividade &amp; Fixos Variáveis
+              </span>
+              <Badge variant="outline" className="text-[10px] font-mono">
+                Comissões: {fmtMoney(previewFolha.totalComissoes)}
+              </Badge>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+              {/* Vendas */}
+              {isVendedor && !isMecanico && !isGerencia && (
+                <>
+                  <div className="space-y-1">
+                    <Label className="text-[11px] font-semibold">
+                      {isVendedorPlus ? 'Motos Mkt Loja' : 'Motos Vendidas'}
+                    </Label>
+                    <Input
+                      inputMode="numeric"
+                      value={motosLojaStr}
+                      onChange={(e) => setMotosLojaStr(e.target.value)}
+                      placeholder="0"
+                      className="h-8 text-xs font-mono bg-background"
+                    />
                   </div>
-                  <div className="text-[11px] text-muted-foreground flex flex-wrap gap-x-3 gap-y-1">
-                    <span>Contratos: <strong className="text-foreground">{vendasSistema.totalContratos}</strong></span>
-                    <span>Mkt Loja: <strong className="text-foreground">{vendasSistema.motosMarketingLoja}</strong></span>
-                    <span>Captação Própria: <strong className="text-foreground">{vendasSistema.motosMarketingProprio}</strong></span>
-                    {(vendasSistema.motosMontadas || 0) > 0 && (
-                      <span>Montagens: <strong className="text-foreground">{vendasSistema.motosMontadas}</strong></span>
-                    )}
-                    {vendasSistema.bateuMeta && (
-                      <span className="text-success font-medium">
-                        Meta atingida (+{formatMoney(vendasSistema.bonusMeta || 0)})
-                      </span>
-                    )}
+                  {isVendedorPlus && (
+                    <>
+                      <div className="space-y-1">
+                        <Label className="text-[11px] font-semibold">Captação Própria</Label>
+                        <Input
+                          inputMode="numeric"
+                          value={motosProprioStr}
+                          onChange={(e) => setMotosProprioStr(e.target.value)}
+                          placeholder="0"
+                          className="h-8 text-xs font-mono bg-background"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <Label className="text-[11px] font-semibold">Valor/Moto Própria</Label>
+                        <Input
+                          inputMode="decimal"
+                          value={valorMktProprioStr}
+                          onChange={(e) => setValorMktProprioStr(e.target.value)}
+                          placeholder="500"
+                          className="h-8 text-xs font-mono bg-background"
+                        />
+                      </div>
+                    </>
+                  )}
+                  {isPercentual && (
+                    <div className="space-y-1">
+                      <Label className="text-[11px] font-semibold">Total Vendido (R$)</Label>
+                      <Input
+                        inputMode="decimal"
+                        value={vendasTotalStr}
+                        onChange={(e) => setVendasTotalStr(e.target.value)}
+                        placeholder="0,00"
+                        className="h-8 text-xs font-mono bg-background"
+                      />
+                    </div>
+                  )}
+                </>
+              )}
+
+              {/* Mecânico */}
+              {isMecanico && (
+                <>
+                  <div className="space-y-1">
+                    <Label className="text-[11px] font-semibold">Motos Montadas</Label>
+                    <Input
+                      inputMode="numeric"
+                      value={motosMontadasStr}
+                      onChange={(e) => setMotosMontadasStr(e.target.value)}
+                      placeholder="0"
+                      className="h-8 text-xs font-mono bg-background"
+                    />
                   </div>
-                </div>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  onClick={handlePuxarVendasDoSistema}
-                  className="h-8 text-xs shrink-0"
-                >
-                  <RefreshCw className="w-3.5 h-3.5 mr-1.5" />
-                  Sincronizar do Sistema
-                </Button>
+                  <div className="space-y-1">
+                    <Label className="text-[11px] font-semibold">R$ por Montagem</Label>
+                    <Input
+                      inputMode="decimal"
+                      value={valorMontagemStr}
+                      onChange={(e) => setValorMontagemStr(e.target.value)}
+                      placeholder="40"
+                      className="h-8 text-xs font-mono bg-background"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <Label className="text-[11px] font-semibold">Revisões Feitas</Label>
+                    <Input
+                      inputMode="numeric"
+                      value={revisoesStr}
+                      onChange={(e) => setRevisoesStr(e.target.value)}
+                      placeholder="0"
+                      className="h-8 text-xs font-mono bg-background"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <Label className="text-[11px] font-semibold">R$ por Revisão</Label>
+                    <Input
+                      inputMode="decimal"
+                      value={valorRevisaoStr}
+                      onChange={(e) => setValorRevisaoStr(e.target.value)}
+                      placeholder="25"
+                      className="h-8 text-xs font-mono bg-background"
+                    />
+                  </div>
+                </>
+              )}
+
+              {/* Gerência */}
+              {isGerencia && (
+                <>
+                  <div className="space-y-1">
+                    <Label className="text-[11px] font-semibold">Motos da Loja</Label>
+                    <Input
+                      inputMode="numeric"
+                      value={motosLojaGerenteStr}
+                      onChange={(e) => setMotosLojaGerenteStr(e.target.value)}
+                      placeholder="0"
+                      className="h-8 text-xs font-mono bg-background"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <Label className="text-[11px] font-semibold">R$ por Moto</Label>
+                    <Input
+                      inputMode="decimal"
+                      value={valorGerenteMotoStr}
+                      onChange={(e) => setValorGerenteMotoStr(e.target.value)}
+                      placeholder="20"
+                      className="h-8 text-xs font-mono bg-background"
+                    />
+                  </div>
+                </>
+              )}
+
+              {/* Sempre disponíveis: Bônus / Meta e Ajuda de Custo */}
+              <div className="space-y-1">
+                <Label className="text-[11px] font-semibold">Bônus / Meta (R$)</Label>
+                <Input
+                  inputMode="decimal"
+                  value={bonusMetaStr}
+                  onChange={(e) => setBonusMetaStr(e.target.value)}
+                  placeholder="0,00"
+                  className="h-8 text-xs font-mono bg-background"
+                />
+              </div>
+              <div className="space-y-1">
+                <Label className="text-[11px] font-semibold">Ajuda de Custo (R$)</Label>
+                <Input
+                  inputMode="decimal"
+                  value={ajudaCustoStr}
+                  onChange={(e) => setAjudaCustoStr(e.target.value)}
+                  placeholder="0,00"
+                  className="h-8 text-xs font-mono bg-background"
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* BLOCO 2: PROVENTOS / COMISSÕES EXTRAS */}
+          <div className="rounded-xl border border-emerald-500/25 bg-emerald-500/[0.03] p-3.5 space-y-2.5">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-bold uppercase tracking-wider text-emerald-700 dark:text-emerald-400 flex items-center gap-1.5">
+                <PlusCircle className="w-3.5 h-3.5" />
+                Outros Proventos / Comissões Extras
+              </span>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() =>
+                  setProventosExtras((prev) => [
+                    ...prev,
+                    { id: `p-${Date.now()}`, nome: '', referencia: '', valorStr: '' },
+                  ])
+                }
+                className="h-7 text-[11px] gap-1 rounded-lg border-emerald-500/40 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-500/10"
+              >
+                <Plus className="w-3 h-3" /> Adicionar Provento
+              </Button>
+            </div>
+
+            {proventosExtras.length === 0 ? (
+              <p className="text-[11px] text-muted-foreground">
+                Nenhum provento extra. Use o botão acima para lançar retorno de banco, reembolso, comissão parceiro ou qualquer ganho adicional.
+              </p>
+            ) : (
+              <div className="space-y-2">
+                {proventosExtras.map((item, idx) => (
+                  <div key={item.id} className="grid grid-cols-12 gap-2 items-center">
+                    <Input
+                      value={item.nome}
+                      onChange={(e) =>
+                        setProventosExtras((prev) =>
+                          prev.map((x, i) => (i === idx ? { ...x, nome: e.target.value } : x))
+                        )
+                      }
+                      placeholder="Ex: Retorno Banco, Reembolso..."
+                      className="col-span-6 h-8 text-xs bg-background"
+                    />
+                    <Input
+                      value={item.referencia}
+                      onChange={(e) =>
+                        setProventosExtras((prev) =>
+                          prev.map((x, i) => (i === idx ? { ...x, referencia: e.target.value } : x))
+                        )
+                      }
+                      placeholder="Ref. (opc.)"
+                      className="col-span-2 h-8 text-xs bg-background"
+                    />
+                    <Input
+                      inputMode="decimal"
+                      value={item.valorStr}
+                      onChange={(e) =>
+                        setProventosExtras((prev) =>
+                          prev.map((x, i) => (i === idx ? { ...x, valorStr: e.target.value } : x))
+                        )
+                      }
+                      placeholder="Valor R$"
+                      className="col-span-3 h-8 text-xs font-mono bg-background"
+                    />
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon"
+                      onClick={() => setProventosExtras((prev) => prev.filter((_, i) => i !== idx))}
+                      className="col-span-1 h-8 w-8 text-rose-600 hover:bg-rose-500/10"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </Button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* BLOCO 3: DESCONTOS & VALES */}
+          <div className="rounded-xl border border-rose-500/25 bg-rose-500/[0.03] p-3.5 space-y-2.5">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-bold uppercase tracking-wider text-rose-700 dark:text-rose-400 flex items-center gap-1.5">
+                <MinusCircle className="w-3.5 h-3.5" />
+                Descontos, Vales &amp; Adiantamentos
+              </span>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() =>
+                  setDescontosExtras((prev) => [
+                    ...prev,
+                    { id: `d-${Date.now()}`, nome: '', valorStr: '' },
+                  ])
+                }
+                className="h-7 text-[11px] gap-1 rounded-lg border-rose-500/40 text-rose-700 dark:text-rose-400 hover:bg-rose-500/10"
+              >
+                <Plus className="w-3 h-3" /> Adicionar Desconto
+              </Button>
+            </div>
+
+            {descontosExtras.length === 0 ? (
+              <p className="text-[11px] text-muted-foreground">
+                Nenhum desconto ou vale manual. INSS/IRRF (quando CLT) são calculados automaticamente.
+              </p>
+            ) : (
+              <div className="space-y-2">
+                {descontosExtras.map((item, idx) => (
+                  <div key={item.id} className="grid grid-cols-12 gap-2 items-center">
+                    <Input
+                      value={item.nome}
+                      onChange={(e) =>
+                        setDescontosExtras((prev) =>
+                          prev.map((x, i) => (i === idx ? { ...x, nome: e.target.value } : x))
+                        )
+                      }
+                      placeholder="Ex: Adiantamento dia 15, Vale, Desconto loja..."
+                      className="col-span-8 h-8 text-xs bg-background"
+                    />
+                    <Input
+                      inputMode="decimal"
+                      value={item.valorStr}
+                      onChange={(e) =>
+                        setDescontosExtras((prev) =>
+                          prev.map((x, i) => (i === idx ? { ...x, valorStr: e.target.value } : x))
+                        )
+                      }
+                      placeholder="Valor R$"
+                      className="col-span-3 h-8 text-xs font-mono bg-background"
+                    />
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon"
+                      onClick={() => setDescontosExtras((prev) => prev.filter((_, i) => i !== idx))}
+                      className="col-span-1 h-8 w-8 text-rose-600 hover:bg-rose-500/10"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </Button>
+                  </div>
+                ))}
               </div>
             )}
 
-            {/* SELETOR DE ESCOPO POR CARGO */}
-            <div className="space-y-3">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-border/60 pb-2.5">
-                <span className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-                  Comissões e Produtividade
-                </span>
-                <div className="flex flex-wrap gap-1">
-                  {[
-                    { id: 'VENDEDOR_PLUS', label: 'Vendedor +' },
-                    { id: 'VENDAS', label: 'Vendas Padrão' },
-                    { id: 'MECANICA', label: 'Oficina' },
-                    { id: 'ADMINISTRATIVO', label: 'Adm / F&I' },
-                    { id: 'GERENCIA', label: 'Gerência' },
-                    { id: 'TODOS', label: 'Todos' },
-                  ].map((tab) => (
-                    <button
-                      key={tab.id}
-                      type="button"
-                      onClick={() => setCargoTab(tab.id)}
-                      className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors ${
-                        cargoTab === tab.id
-                          ? 'bg-primary text-primary-foreground'
-                          : 'bg-muted/40 text-muted-foreground hover:text-foreground'
-                      }`}
-                    >
-                      {tab.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
+            {/* Faltas & Horas Extras (Opcional / Recolhível) */}
+            <div className="pt-2 border-t border-border/50">
+              <button
+                type="button"
+                onClick={() => setShowPontoExtras((v) => !v)}
+                className="text-[11px] font-semibold text-muted-foreground hover:text-foreground flex items-center gap-1"
+              >
+                <Clock className="w-3 h-3" />
+                Faltas, Atrasos, Horas Extras &amp; Pensão (opcional)
+                {showPontoExtras ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+              </button>
 
-              {/* 1. VENDEDOR + */}
-              {(cargoTab === 'VENDEDOR_PLUS' || (cargoTab === 'TODOS' && isVendedorPlus)) && (
-                <div className="rounded-lg border border-border/70 bg-background p-4 space-y-4">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-semibold text-foreground flex items-center gap-1.5">
-                      <Bike className="w-3.5 h-3.5 text-muted-foreground" />
-                      Comissão Vendedor + (Mkt Loja vs Captação Própria)
-                    </span>
-                    <span className="text-xs font-mono font-semibold text-foreground">
-                      Subtotal: {formatMoney(comissaoMotosPrevia)}
-                    </span>
+              {showPontoExtras && (
+                <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 pt-2.5">
+                  <div className="space-y-1">
+                    <Label className="text-[10.5px]">Faltas (dias)</Label>
+                    <Input
+                      inputMode="decimal"
+                      value={faltasDiasStr}
+                      onChange={(e) => setFaltasDiasStr(e.target.value)}
+                      placeholder="0"
+                      className="h-8 text-xs font-mono bg-background"
+                    />
                   </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                    <div className="rounded-md border border-border/60 bg-muted/15 p-3 space-y-2.5">
-                      <div className="flex items-center justify-between">
-                        <Label className="text-xs font-semibold">Motos Mkt da Loja (Escalão)</Label>
-                        <span className="text-[11px] font-mono text-muted-foreground">
-                          {qtdMotosLoja > 0 ? `${formatMoney(valorUnitario)}/un` : 'Faixa progressiva'}
-                        </span>
-                      </div>
-                      <Input
-                        type="number"
-                        min="0"
-                        value={form.motosMarketingLoja}
-                        onChange={(e) => {
-                          const loja = Math.max(0, parseInt(e.target.value) || 0);
-                          const prop = Number(form.motosMarketingProprio) || 0;
-                          setForm({
-                            ...form,
-                            motosMarketingLoja: loja,
-                            motosVendidas: loja + prop,
-                          });
-                        }}
-                        className="h-9"
-                      />
-                      <div className="flex flex-wrap gap-1 pt-0.5">
-                        {tabelaParaCalculo.map((r, idx) => {
-                          const ativa = qtdMotosLoja >= r.de && qtdMotosLoja <= r.ate && qtdMotosLoja > 0;
-                          return (
-                            <span
-                              key={idx}
-                              className={`text-[10px] px-1.5 py-0.5 rounded border ${
-                                ativa
-                                  ? 'bg-primary/10 text-primary border-primary/30 font-semibold'
-                                  : 'bg-background text-muted-foreground border-border/60'
-                              }`}
-                            >
-                              {r.de}-{r.ate >= 999 ? '+' : r.ate}: R$ {r.valorPorMoto}
-                            </span>
-                          );
-                        })}
-                      </div>
-                    </div>
-
-                    <div className="rounded-md border border-border/60 bg-muted/15 p-3 space-y-2.5">
-                      <div className="flex items-center justify-between">
-                        <Label className="text-xs font-semibold">Motos Captação Própria</Label>
-                        <span className="text-[11px] font-mono text-muted-foreground">
-                          Total: {formatMoney(comissaoMotosProprioPrevia)}
-                        </span>
-                      </div>
-                      <div className="grid grid-cols-2 gap-2">
-                        <div className="space-y-1">
-                          <Label className="text-[10px] text-muted-foreground">Qtd. Motos</Label>
-                          <Input
-                            type="number"
-                            min="0"
-                            value={form.motosMarketingProprio}
-                            onChange={(e) => {
-                              const prop = Math.max(0, parseInt(e.target.value) || 0);
-                              const loja = Number(form.motosMarketingLoja) || 0;
-                              setForm({
-                                ...form,
-                                motosMarketingProprio: prop,
-                                motosVendidas: loja + prop,
-                              });
-                            }}
-                            className="h-9"
-                          />
-                        </div>
-                        <div className="space-y-1">
-                          <Label className="text-[10px] text-muted-foreground">Valor Fixo/Un (R$)</Label>
-                          <Input
-                            type="number"
-                            step="10"
-                            value={form.valorMarketingProprio}
-                            onChange={(e) =>
-                              setForm({
-                                ...form,
-                                valorMarketingProprio: Number(e.target.value) || 0,
-                              })
-                            }
-                            className="h-9"
-                          />
-                        </div>
-                      </div>
-                    </div>
+                  <div className="space-y-1">
+                    <Label className="text-[10.5px]">Atrasos (min)</Label>
+                    <Input
+                      inputMode="numeric"
+                      value={atrasosMinStr}
+                      onChange={(e) => setAtrasosMinStr(e.target.value)}
+                      placeholder="0"
+                      className="h-8 text-xs font-mono bg-background"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <Label className="text-[10.5px]">H. Extra 50%</Label>
+                    <Input
+                      inputMode="decimal"
+                      value={horas50Str}
+                      onChange={(e) => setHoras50Str(e.target.value)}
+                      placeholder="0"
+                      className="h-8 text-xs font-mono bg-background"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <Label className="text-[10.5px]">H. Extra 100%</Label>
+                    <Input
+                      inputMode="decimal"
+                      value={horas100Str}
+                      onChange={(e) => setHoras100Str(e.target.value)}
+                      placeholder="0"
+                      className="h-8 text-xs font-mono bg-background"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <Label className="text-[10.5px]">Pensão (R$)</Label>
+                    <Input
+                      inputMode="decimal"
+                      value={pensaoStr}
+                      onChange={(e) => setPensaoStr(e.target.value)}
+                      placeholder="0,00"
+                      className="h-8 text-xs font-mono bg-background"
+                    />
                   </div>
                 </div>
               )}
-
-              {/* 2. VENDEDOR PADRÃO */}
-              {(cargoTab === 'VENDAS' || (cargoTab === 'TODOS' && !isVendedorPlus)) && (
-                <div className="rounded-lg border border-border/70 bg-background p-4 space-y-4">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-semibold text-foreground flex items-center gap-1.5">
-                      <Bike className="w-3.5 h-3.5 text-muted-foreground" />
-                      {isPercentual
-                        ? `Comissão Percentual (${funcionario.commissionRate}% sobre vendas)`
-                        : 'Comissão de Vendas por Faixa (Unidades)'}
-                    </span>
-                    <span className="text-xs font-mono font-semibold text-foreground">
-                      Subtotal: {formatMoney(comissaoMotosPrevia)}
-                    </span>
-                  </div>
-
-                  {isPercentual ? (
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                      <div className="space-y-1.5">
-                        <Label className="text-xs">Volume Total de Vendas (R$)</Label>
-                        <Input
-                          type="number"
-                          step="0.01"
-                          value={form.vendasTotalReais}
-                          onChange={(e) =>
-                            setForm({ ...form, vendasTotalReais: Number(e.target.value) || 0 })
-                          }
-                          className="h-9"
-                        />
-                      </div>
-                      <div className="space-y-1.5">
-                        <Label className="text-xs">Qtd. Contratos Fechados</Label>
-                        <Input
-                          type="number"
-                          min="0"
-                          value={form.motosVendidas}
-                          onChange={(e) =>
-                            setForm({
-                              ...form,
-                              motosVendidas: Math.max(0, parseInt(e.target.value) || 0),
-                            })
-                          }
-                          className="h-9"
-                        />
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 items-end">
-                      <div className="space-y-1.5">
-                        <Label className="text-xs">Total de Veículos Vendidos</Label>
-                        <Input
-                          type="number"
-                          min="0"
-                          value={form.motosVendidas}
-                          onChange={(e) =>
-                            setForm({
-                              ...form,
-                              motosVendidas: Math.max(0, parseInt(e.target.value) || 0),
-                            })
-                          }
-                          className="h-9"
-                        />
-                      </div>
-                      <div className="sm:col-span-2 flex flex-wrap gap-1.5 pb-1">
-                        {tabelaParaCalculo.map((r, idx) => {
-                          const ativa = qtdMotos >= r.de && qtdMotos <= r.ate && qtdMotos > 0;
-                          return (
-                            <span
-                              key={idx}
-                              className={`text-[11px] px-2 py-1 rounded border ${
-                                ativa
-                                  ? 'bg-primary/10 text-primary border-primary/30 font-semibold'
-                                  : 'bg-muted/20 text-muted-foreground border-border/60'
-                              }`}
-                            >
-                              {r.de} a {r.ate >= 999 ? '+' : r.ate} un: R$ {r.valorPorMoto}/un
-                            </span>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {/* 3. OFICINA & MECÂNICO */}
-              {(cargoTab === 'MECANICA' || cargoTab === 'TODOS') && (
-                <div className="rounded-lg border border-border/70 bg-background p-4 space-y-4">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-semibold text-foreground flex items-center gap-1.5">
-                      <Wrench className="w-3.5 h-3.5 text-muted-foreground" />
-                      Oficina: Montagem de Motos 0km, Revisões e O.S.
-                    </span>
-                    <span className="text-xs font-mono font-semibold text-foreground">
-                      Subtotal: {formatMoney(comissaoMontagemPrevia + comissaoRevisoesPrevia + comissaoServicosPrevia + comissaoTreinamentoPrevia)}
-                    </span>
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
-                    <div className="space-y-1.5">
-                      <Label className="text-xs">Motos 0km Montadas</Label>
-                      <Input
-                        type="number"
-                        min="0"
-                        value={form.motosMontadas}
-                        onChange={(e) =>
-                          setForm({
-                            ...form,
-                            motosMontadas: Math.max(0, parseInt(e.target.value) || 0),
-                          })
-                        }
-                        className="h-9"
-                      />
-                    </div>
-                    <div className="space-y-1.5">
-                      <Label className="text-xs">Valor por Montagem (R$)</Label>
-                      <Input
-                        type="number"
-                        step="0.01"
-                        value={form.valorPorMontagem}
-                        onChange={(e) =>
-                          setForm({ ...form, valorPorMontagem: Number(e.target.value) })
-                        }
-                        className="h-9"
-                      />
-                    </div>
-                    <div className="space-y-1.5">
-                      <Label className="text-xs">Revisões Periódicas</Label>
-                      <Input
-                        type="number"
-                        min="0"
-                        value={form.revisoesExecutadas}
-                        onChange={(e) =>
-                          setForm({
-                            ...form,
-                            revisoesExecutadas: Math.max(0, parseInt(e.target.value) || 0),
-                          })
-                        }
-                        className="h-9"
-                      />
-                    </div>
-                    <div className="space-y-1.5">
-                      <Label className="text-xs">Valor por Revisão (R$)</Label>
-                      <Input
-                        type="number"
-                        step="0.01"
-                        value={form.valorPorRevisao}
-                        onChange={(e) =>
-                          setForm({ ...form, valorPorRevisao: Number(e.target.value) })
-                        }
-                        className="h-9"
-                      />
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2 border-t border-border/50">
-                    <div className="space-y-1.5">
-                      <Label className="text-xs">Comissão O.S. / Peças (R$)</Label>
-                      <Input
-                        type="number"
-                        step="0.01"
-                        value={form.comissaoServicos}
-                        onChange={(e) =>
-                          setForm({ ...form, comissaoServicos: Number(e.target.value) })
-                        }
-                        className="h-9"
-                      />
-                    </div>
-                    <div className="space-y-1.5">
-                      <Label className="text-xs">Bônus Treinamento Técnico (R$)</Label>
-                      <Input
-                        type="number"
-                        step="0.01"
-                        value={form.comissaoTreinamento}
-                        onChange={(e) =>
-                          setForm({ ...form, comissaoTreinamento: Number(e.target.value) })
-                        }
-                        className="h-9"
-                      />
-                    </div>
-                    <div className="space-y-1.5">
-                      <Label className="text-xs">Descrição do Curso / Certificação</Label>
-                      <Input
-                        type="text"
-                        placeholder="Ex: Certificação Técnica / Treinamento"
-                        value={form.comissaoTreinamentoDescricao}
-                        onChange={(e) =>
-                          setForm({ ...form, comissaoTreinamentoDescricao: e.target.value })
-                        }
-                        className="h-9"
-                      />
-                    </div>
-                  </div>
-                </div>
-              )}
-
-              {/* 4. ADMINISTRATIVO / F&I / PARCERIAS */}
-              {(cargoTab === 'ADMINISTRATIVO' ||
-                cargoTab === 'VENDAS' ||
-                cargoTab === 'VENDEDOR_PLUS' ||
-                cargoTab === 'TODOS') && (
-                <div className="rounded-lg border border-border/70 bg-background p-4 space-y-4">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-semibold text-foreground flex items-center gap-1.5">
-                      <Receipt className="w-3.5 h-3.5 text-muted-foreground" />
-                      F&I, Moto Parceiro e Reembolsos / Ajudas de Custo
-                    </span>
-                    <span className="text-xs font-mono font-semibold text-foreground">
-                      F&I + Parceiro: {formatMoney(comissaoRetornoPrevia + comissaoMotoParceiroPrevia)}
-                    </span>
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                    <div className="rounded-md border border-border/60 bg-muted/15 p-3 space-y-2">
-                      <Label className="text-xs font-semibold">Comissão Retorno F&I / Bancos (R$)</Label>
-                      <Input
-                        type="number"
-                        step="0.01"
-                        placeholder="0.00"
-                        value={form.comissaoRetorno}
-                        onChange={(e) =>
-                          setForm({ ...form, comissaoRetorno: Number(e.target.value) })
-                        }
-                        className="h-9"
-                      />
-                      <Input
-                        type="text"
-                        placeholder="Instituição / Operação (ex: Santander, BV)"
-                        value={form.retornoDescricao}
-                        onChange={(e) => setForm({ ...form, retornoDescricao: e.target.value })}
-                        className="h-8 text-xs"
-                      />
-                    </div>
-
-                    <div className="rounded-md border border-border/60 bg-muted/15 p-3 space-y-2">
-                      <Label className="text-xs font-semibold">Comissão Moto Parceiro / Repasse</Label>
-                      <div className="grid grid-cols-3 gap-2">
-                        <Input
-                          type="number"
-                          min="0"
-                          placeholder="Qtd"
-                          value={form.motoParceiroQtd}
-                          onChange={(e) => {
-                            const qtd = Math.max(0, parseInt(e.target.value) || 0);
-                            setForm({
-                              ...form,
-                              motoParceiroQtd: qtd,
-                              comissaoMotoParceiro:
-                                valorPadraoMotoParceiroUn > 0
-                                  ? +(qtd * valorPadraoMotoParceiroUn).toFixed(2)
-                                  : form.comissaoMotoParceiro,
-                            });
-                          }}
-                          className="h-9 text-xs"
-                        />
-                        <Input
-                          type="number"
-                          step="0.01"
-                          placeholder="Valor R$"
-                          value={form.comissaoMotoParceiro}
-                          onChange={(e) =>
-                            setForm({ ...form, comissaoMotoParceiro: Number(e.target.value) })
-                          }
-                          className="col-span-2 h-9"
-                        />
-                      </div>
-                      <Input
-                        type="text"
-                        placeholder="Parceiro / Indicação"
-                        value={form.motoParceiroDescricao}
-                        onChange={(e) =>
-                          setForm({ ...form, motoParceiroDescricao: e.target.value })
-                        }
-                        className="h-8 text-xs"
-                      />
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2 border-t border-border/50">
-                    <div className="space-y-1.5">
-                      <Label className="text-xs">Ajuda de Custo Isenta (R$)</Label>
-                      <Input
-                        type="number"
-                        step="0.01"
-                        placeholder="0.00"
-                        value={form.ajudaDeCusto}
-                        onChange={(e) =>
-                          setForm({ ...form, ajudaDeCusto: Number(e.target.value) })
-                        }
-                        className="h-9"
-                      />
-                      <Input
-                        type="text"
-                        placeholder="Descrição (ex: Combustível / Deslocamento)"
-                        value={form.ajudaDeCustoDescricao}
-                        onChange={(e) =>
-                          setForm({ ...form, ajudaDeCustoDescricao: e.target.value })
-                        }
-                        className="h-8 text-xs"
-                      />
-                    </div>
-
-                    <div className="space-y-1.5">
-                      <Label className="text-xs">Reembolso de Despesas (R$)</Label>
-                      <Input
-                        type="number"
-                        step="0.01"
-                        placeholder="0.00"
-                        value={form.reembolsoDespesas}
-                        onChange={(e) =>
-                          setForm({ ...form, reembolsoDespesas: Number(e.target.value) })
-                        }
-                        className="h-9"
-                      />
-                      <Input
-                        type="text"
-                        placeholder="Descrição (ex: Cartório / Correios / Despachante)"
-                        value={form.reembolsoDespesasDescricao}
-                        onChange={(e) =>
-                          setForm({ ...form, reembolsoDespesasDescricao: e.target.value })
-                        }
-                        className="h-8 text-xs"
-                      />
-                    </div>
-                  </div>
-                </div>
-              )}
-
-              {/* 5. GERÊNCIA & METAS */}
-              {(cargoTab === 'GERENCIA' || cargoTab === 'TODOS') && (
-                <div className="rounded-lg border border-border/70 bg-background p-4 space-y-4">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-semibold text-foreground flex items-center gap-1.5">
-                      <Trophy className="w-3.5 h-3.5 text-muted-foreground" />
-                      Gerência: Volume da Loja e Bônus de Meta Mensal
-                    </span>
-                    <span className="text-xs font-mono font-semibold text-foreground">
-                      Comissão Loja: {formatMoney(comissaoGeralPrevia)}
-                    </span>
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                    <div className="space-y-1.5">
-                      <Label className="text-xs">Motos Vendidas pela Loja</Label>
-                      <Input
-                        type="number"
-                        min="0"
-                        value={form.motosLojaGerente}
-                        onChange={(e) => {
-                          const motos = Math.max(0, parseInt(e.target.value) || 0);
-                          const valorUnit = Number(form.valorComissaoGerentePorMoto) || 0;
-                          setForm({
-                            ...form,
-                            motosLojaGerente: motos,
-                            comissaoGeral: +(motos * valorUnit).toFixed(2),
-                          });
-                        }}
-                        className="h-9"
-                      />
-                    </div>
-                    <div className="space-y-1.5">
-                      <Label className="text-xs">Valor por Moto da Loja (R$)</Label>
-                      <Input
-                        type="number"
-                        step="0.01"
-                        value={form.valorComissaoGerentePorMoto}
-                        onChange={(e) => {
-                          const valorUnit = Number(e.target.value) || 0;
-                          const motos = Number(form.motosLojaGerente) || 0;
-                          setForm({
-                            ...form,
-                            valorComissaoGerentePorMoto: valorUnit,
-                            comissaoGeral: +(motos * valorUnit).toFixed(2),
-                          });
-                        }}
-                        className="h-9"
-                      />
-                    </div>
-                    <div className="space-y-1.5">
-                      <Label className="text-xs">Bônus de Meta Atingida (R$)</Label>
-                      <Input
-                        type="number"
-                        step="0.01"
-                        value={form.bonusMetaBatida ?? form.bonusMetas ?? 0}
-                        onChange={(e) => {
-                          const val = Number(e.target.value) || 0;
-                          setForm({ ...form, bonusMetaBatida: val, bonusMetas: val });
-                        }}
-                        className="h-9"
-                      />
-                    </div>
-                  </div>
-                </div>
-              )}
-
-              {/* CADERNO DE ATIVIDADES & SERVIÇOS REALIZADOS */}
-              <div className="rounded-lg border border-border/70 bg-background p-4 space-y-4">
-                <div className="space-y-1">
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                    <span className="text-xs font-bold text-foreground flex items-center gap-1.5">
-                      <BookOpen className="w-4 h-4 text-primary" />
-                      Caderno de Atividades & Serviços Realizados (Consórcio, Seguro, Acessórios)
-                    </span>
-
-                    <Button
-                      type="button"
-                      variant="default"
-                      size="sm"
-                      onClick={handleAdicionarItemLivre}
-                      className="h-7 px-2.5 text-[11px] font-bold bg-primary text-primary-foreground shadow-xs gap-1"
-                    >
-                      <Plus className="w-3.5 h-3.5" /> Adicionar Atividade / Serviço
-                    </Button>
-                  </div>
-                  <p className="text-[11px] text-muted-foreground">
-                    Especifique detalhadamente tudo o que foi realizado pelo colaborador. Os lançamentos serão exibidos no demonstrativo com a descrição exata, sem o termo comissão.
-                  </p>
-                </div>
-
-                {catalogoFiltrado.length > 0 && (
-                  <div className="flex items-center gap-1.5 flex-wrap pt-1">
-                    <span className="text-[10px] text-muted-foreground font-semibold uppercase tracking-wider mr-1">
-                      Atalhos rápidos:
-                    </span>
-                    {catalogoFiltrado.map((tipo) => (
-                      <Button
-                        key={tipo.id}
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        onClick={() => handleAdicionarComissaoDoCatalogo(tipo)}
-                        className="h-6 px-2 text-[10px] border-border/80 hover:bg-muted font-medium"
-                      >
-                        <Plus className="w-2.5 h-2.5 mr-1 text-primary" /> {tipo.nome}
-                      </Button>
-                    ))}
-                  </div>
-                )}
-
-                {/* LISTA DE ITENS ESPECIFICADOS */}
-                {!form.comissoesDetalhadas || form.comissoesDetalhadas.length === 0 ? (
-                  <div className="rounded-lg border border-dashed border-border/80 bg-muted/10 p-3.5 text-center">
-                    <p className="text-xs text-muted-foreground">
-                      Nenhum item específico adicionado. Use os atalhos acima ou clique em <strong>Adicionar Atividade / Serviço</strong> para registrar os itens realizados.
-                    </p>
-                  </div>
-                ) : (
-                  <div className="space-y-2.5">
-                    {form.comissoesDetalhadas.map((comissao, idx) => (
-                      <div
-                        key={idx}
-                        className="space-y-1.5 bg-muted/20 p-2.5 rounded-lg border border-border/60"
-                      >
-                        <div className="flex items-center gap-2">
-                          <Input
-                            type="text"
-                            value={comissao.nome}
-                            onChange={(e) =>
-                              handleAlterarComissaoCustom(idx, 'nome', e.target.value)
-                            }
-                            placeholder="Descrição do que foi feito (ex: Consórcio Grupo 45, Seguro Proteção, Venda Capacete)"
-                            className="flex-1 h-8 text-xs font-medium"
-                          />
-                          <Input
-                            type="text"
-                            value={comissao.referencia || ''}
-                            onChange={(e) =>
-                              handleAlterarComissaoCustom(idx, 'referencia', e.target.value)
-                            }
-                            placeholder="Data / Ref (ex: 15/10 ou 2 un)"
-                            className="w-32 h-8 text-xs text-center"
-                          />
-                          <Input
-                            type="number"
-                            step="0.01"
-                            value={comissao.valor}
-                            onChange={(e) =>
-                              handleAlterarComissaoCustom(idx, 'valor', e.target.value)
-                            }
-                            className="w-28 h-8 text-xs font-mono font-bold"
-                            placeholder="R$ 0,00"
-                          />
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="icon"
-                            onClick={() => handleRemoverComissaoCustom(idx)}
-                            className="h-8 w-8 text-muted-foreground hover:text-destructive shrink-0"
-                            title="Remover este item"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </Button>
-                        </div>
-                        <Input
-                          type="text"
-                          value={comissao.observacao || ''}
-                          onChange={(e) =>
-                            handleAlterarComissaoCustom(idx, 'observacao', e.target.value)
-                          }
-                          placeholder="Anotação do caderno: cliente atendido, proposta, moto, detalhes adicionais..."
-                          className="h-7 text-[11px] italic bg-background/50 border-dashed text-muted-foreground focus:text-foreground"
-                        />
-                      </div>
-                    ))}
-                  </div>
-                )}
-
-                {/* BLOCO DO CADERNO DE ANOTAÇÕES GERAL (DIÁRIO DE BORDO DO COLABORADOR) */}
-                <div className="rounded-lg border border-amber-500/30 bg-amber-500/5 p-3 space-y-2">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-bold text-amber-900 dark:text-amber-400 flex items-center gap-1.5">
-                      <StickyNote className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
-                      Caderno de Anotações & Diário de Bordo do Colaborador (Geral do Mês)
-                    </span>
-                    <span className="text-[10px] text-amber-700 dark:text-amber-300 font-mono">
-                      Registro de Atividades
-                    </span>
-                  </div>
-                  <p className="text-[11px] text-muted-foreground leading-relaxed">
-                    Caderno livre para registrar o histórico de tudo o que foi feito pelo colaborador no mês (atendimentos, suporte a clientes, tarefas cumpridas, metas e ocorrências).
-                  </p>
-                  <Textarea
-                    value={form.cadernoAnotacoes || ''}
-                    onChange={(e) => setForm({ ...form, cadernoAnotacoes: e.target.value })}
-                    placeholder="Escreva aqui as anotações do colaborador como em um caderno pautado...&#10;Ex:&#10;- 08/10: Fechamento de consórcio Shineray para o cliente Marcos (cota contemplada)&#10;- 14/10: Atendimento e entrega técnica de 2 motos na oficina&#10;- 22/10: Apoio no treinamento de vendas e pós-venda"
-                    className="min-h-[85px] text-xs font-sans bg-background/90 border-border/80 resize-y leading-relaxed"
-                  />
-                </div>
-
-                <div className="pt-2 border-t border-border/50 flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <div>
-                    <span className="text-muted-foreground">Total de Atividades e Serviços: </span>
-                    <strong className="font-mono text-foreground font-bold">{formatMoney(totalTodasComissoes)}</strong>
-                  </div>
-                  <div>
-                    <span className="text-muted-foreground">Reflexo DSR: </span>
-                    <strong className="font-mono text-foreground">
-                      {pagarDSR ? formatMoney(dsrComissaoPrevia) : 'Isento'}
-                    </strong>
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            {/* HORAS EXTRAS, FALTAS E OUTROS LANÇAMENTOS */}
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              {/* Horas Extras */}
-              <div className="rounded-lg border border-border/70 bg-background p-4 space-y-3">
-                <div className="text-xs font-semibold uppercase tracking-wider text-muted-foreground flex items-center gap-1.5">
-                  <Clock className="w-3.5 h-3.5" /> Horas Extras e Calendário DSR
-                </div>
-                <div className="grid grid-cols-3 gap-2.5">
-                  <div className="space-y-1">
-                    <Label className="text-[11px]">H.E. 50% (h)</Label>
-                    <Input
-                      type="number"
-                      step="0.5"
-                      value={form.horas50}
-                      onChange={(e) => setForm({ ...form, horas50: Number(e.target.value) })}
-                      className="h-8 text-xs"
-                    />
-                  </div>
-                  <div className="space-y-1">
-                    <Label className="text-[11px]">H.E. 100% (h)</Label>
-                    <Input
-                      type="number"
-                      step="0.5"
-                      value={form.horas100}
-                      onChange={(e) => setForm({ ...form, horas100: Number(e.target.value) })}
-                      className="h-8 text-xs"
-                    />
-                  </div>
-                  <div className="space-y-1">
-                    <Label className="text-[11px]">Noturno (h)</Label>
-                    <Input
-                      type="number"
-                      step="0.5"
-                      value={form.horasNoturnas}
-                      onChange={(e) => setForm({ ...form, horasNoturnas: Number(e.target.value) })}
-                      className="h-8 text-xs"
-                    />
-                  </div>
-                </div>
-                <div className="grid grid-cols-2 gap-2.5 pt-2 border-t border-border/50">
-                  <div className="space-y-1">
-                    <Label className="text-[11px] text-muted-foreground">Dias Úteis no Mês</Label>
-                    <Input
-                      type="number"
-                      value={form.diasUteis}
-                      onChange={(e) => setForm({ ...form, diasUteis: Number(e.target.value) })}
-                      className="h-8 text-xs"
-                    />
-                  </div>
-                  <div className="space-y-1">
-                    <Label className="text-[11px] text-muted-foreground">Domingos / Feriados</Label>
-                    <Input
-                      type="number"
-                      value={form.domingosEFeriados}
-                      onChange={(e) =>
-                        setForm({ ...form, domingosEFeriados: Number(e.target.value) })
-                      }
-                      className="h-8 text-xs"
-                    />
-                  </div>
-                </div>
-              </div>
-
-              {/* Faltas e Atrasos */}
-              <div className="rounded-lg border border-border/70 bg-background p-4 space-y-3">
-                <div className="text-xs font-semibold uppercase tracking-wider text-muted-foreground flex items-center gap-1.5">
-                  <AlertCircle className="w-3.5 h-3.5" /> Ausências, Adiantamentos e Descontos
-                </div>
-                <div className="grid grid-cols-3 gap-2.5">
-                  <div className="space-y-1">
-                    <Label className="text-[11px]">Faltas (Dias)</Label>
-                    <Input
-                      type="number"
-                      value={form.faltasDias}
-                      onChange={(e) => setForm({ ...form, faltasDias: Number(e.target.value) })}
-                      className="h-8 text-xs"
-                    />
-                  </div>
-                  <div className="space-y-1">
-                    <Label className="text-[11px]">Atrasos (Min)</Label>
-                    <Input
-                      type="number"
-                      value={form.atrasosMinutos}
-                      onChange={(e) => setForm({ ...form, atrasosMinutos: Number(e.target.value) })}
-                      className="h-8 text-xs"
-                    />
-                  </div>
-                  <div className="space-y-1">
-                    <Label className="text-[11px]">Pensão (R$)</Label>
-                    <Input
-                      type="number"
-                      step="0.01"
-                      value={form.pensaoAlimenticia}
-                      onChange={(e) =>
-                        setForm({ ...form, pensaoAlimenticia: Number(e.target.value) })
-                      }
-                      className="h-8 text-xs"
-                    />
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-2 gap-2.5 pt-2 border-t border-border/50">
-                  <div className="space-y-1">
-                    <Label className="text-[11px]">Outro Provento (R$)</Label>
-                    <Input
-                      type="number"
-                      step="0.01"
-                      placeholder="0.00"
-                      value={form.outrosProventos}
-                      onChange={(e) => setForm({ ...form, outrosProventos: Number(e.target.value) })}
-                      className="h-8 text-xs"
-                    />
-                    <Input
-                      type="text"
-                      placeholder="Descrição do provento"
-                      value={form.outrosProventosDescricao}
-                      onChange={(e) =>
-                        setForm({ ...form, outrosProventosDescricao: e.target.value })
-                      }
-                      className="h-7 text-[11px]"
-                    />
-                  </div>
-                  <div className="space-y-1">
-                    <Label className="text-[11px]">Adiantamento / Desconto (R$)</Label>
-                    <Input
-                      type="number"
-                      step="0.01"
-                      placeholder="0.00"
-                      value={form.outrosDescontos}
-                      onChange={(e) => setForm({ ...form, outrosDescontos: Number(e.target.value) })}
-                      className="h-8 text-xs"
-                    />
-                    <Input
-                      type="text"
-                      placeholder="Ex: Vale / Adiantamento"
-                      value={form.outrosDescontosDescricao}
-                      onChange={(e) =>
-                        setForm({ ...form, outrosDescontosDescricao: e.target.value })
-                      }
-                      className="h-7 text-[11px]"
-                    />
-                  </div>
-                </div>
-              </div>
             </div>
           </div>
 
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-6 py-3.5 border-t border-border/60 bg-muted/20 shrink-0">
-            <div className="flex flex-wrap items-center gap-4 text-xs">
-              <div>
-                <span className="text-[10px] uppercase text-muted-foreground block">Bruto Total</span>
-                <strong className="font-mono text-foreground">{formatMoney(previewFolha.totalProventos)}</strong>
-              </div>
-              {adicionalInsalubridade > 0 && (
-                <div>
-                  <span className="text-[10px] uppercase text-muted-foreground block">Insalubridade</span>
-                  <strong className="font-mono text-amber-600 dark:text-amber-400">+{formatMoney(adicionalInsalubridade)}</strong>
-                </div>
-              )}
-              <div>
-                <span className="text-[10px] uppercase text-muted-foreground block">Comissões + DSR</span>
-                <strong className="font-mono text-primary">
-                  {formatMoney((previewFolha.totalComissoes || 0) + (previewFolha.comissaoDSR || 0))}
-                </strong>
-              </div>
-              <div>
-                <span className="text-[10px] uppercase text-muted-foreground block">INSS / IRRF / Desc.</span>
-                <strong className="font-mono text-destructive">-{formatMoney(previewFolha.totalDescontos)}</strong>
-              </div>
-              <div className="px-2.5 py-1 rounded-md bg-emerald-500/10 border border-emerald-500/25">
-                <span className="text-[10px] uppercase text-emerald-700 dark:text-emerald-400 font-semibold block">
-                  Líquido a Pagar
-                </span>
-                <strong className="font-mono text-sm text-emerald-700 dark:text-emerald-400">
-                  {formatMoney(previewFolha.salarioLiquido)}
-                </strong>
-              </div>
-            </div>
-
-            <div className="flex items-center justify-end gap-2">
-              <Button type="button" variant="outline" size="sm" onClick={onClose}>
-                Cancelar
-              </Button>
-              <Button type="submit" size="sm" disabled={salvando}>
-                <Save className="w-4 h-4 mr-1.5" />
-                {salvando ? 'Processando...' : 'Recalcular e Salvar Folha'}
-              </Button>
-            </div>
+          {/* OBSERVAÇÃO OPCIONAL */}
+          <div className="space-y-1">
+            <Label className="text-[11px] font-semibold text-muted-foreground">
+              Observação no Contracheque (opcional)
+            </Label>
+            <Textarea
+              value={anotacoes}
+              onChange={(e) => setAnotacoes(e.target.value)}
+              placeholder="Ex: Detalhes combinados, datas de pagamento ou observações do mês..."
+              className="text-xs min-h-[54px] bg-background"
+            />
           </div>
-        </form>
+        </div>
+
+        {/* RODAPÉ */}
+        <div className="px-5 py-3 border-t border-border/60 bg-muted/30 flex flex-wrap items-center justify-between gap-2 shrink-0">
+          <Button type="button" variant="ghost" size="sm" onClick={onClose} disabled={salvando}>
+            Cancelar
+          </Button>
+          <div className="flex items-center gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={salvando}
+              onClick={() => void handleSalvarClick(false)}
+              className="gap-1.5"
+            >
+              <Save className="w-3.5 h-3.5" />
+              {salvando ? 'Salvando...' : 'Salvar'}
+            </Button>
+            {onSalvarEAbrirHolerite && (
+              <Button
+                type="button"
+                size="sm"
+                disabled={salvando}
+                onClick={() => void handleSalvarClick(true)}
+                className="gap-1.5 font-semibold"
+              >
+                <FileText className="w-3.5 h-3.5" />
+                Salvar e Abrir Contracheque
+              </Button>
+            )}
+          </div>
+        </div>
       </DialogContent>
     </Dialog>
   );

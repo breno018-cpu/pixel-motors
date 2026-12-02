@@ -111,6 +111,17 @@ import ModulosEspeciais from '@/components/payroll/ModulosEspeciais';
 import GestaoFuncionarios from '@/components/payroll/GestaoFuncionarios';
 import LancamentoRapidoFimDeMes from '@/components/payroll/LancamentoRapidoFimDeMes';
 import { ConfigComissoesCargoTab } from '@/components/payroll/ConfigComissoesCargoTab';
+import { ConfigIndividualColaboradoresTab } from '@/components/payroll/ConfigIndividualColaboradoresTab';
+import { FechamentoSimplesFolha } from '@/components/payroll/FechamentoSimplesFolha';
+import {
+  calcularFolhaComConfigIndividual,
+  fetchCloudIndividualConfigs,
+  loadLocalIndividualConfigs,
+  pushCloudIndividualConfigs,
+  saveLocalIndividualConfigs,
+  type ConfigIndividualColaborador,
+  type PayrollIndividualStoreState,
+} from '@/lib/payrollIndividualConfig';
 import { TabTransition } from '@/components/ui/TabTransition';
 import { ErrorBoundary } from '@/components/common/ErrorBoundary';
 import { resolveSaleStore, isMontesClarosStore } from '@/lib/storeResolution';
@@ -201,13 +212,132 @@ export default function Payroll() {
     }
   }, [empresaHook]);
 
-  // Para cada funcionário ativo, usa a folha já salva no Supabase para o mês ou calcula uma prévia em tempo real (integrada com as vendas do mês!)
+  // Configurações individuais por colaborador (declarado antes de linhasFolhaMes para atualizar contracheques em tempo real!)
+  const [individualConfigState, setIndividualConfigState] = useState<PayrollIndividualStoreState>(() =>
+    loadLocalIndividualConfigs()
+  );
+
+  useEffect(() => {
+    void (async () => {
+      const local = loadLocalIndividualConfigs();
+      const cloud = await fetchCloudIndividualConfigs();
+      if (cloud && (cloud.updatedAt || '') > (local.updatedAt || '')) {
+        saveLocalIndividualConfigs(cloud);
+        setIndividualConfigState(cloud);
+      }
+    })();
+  }, []);
+
+  // Para cada funcionário ativo, aplica sempre a Configuração Individual (quando existir) + variáveis salvas ou vendas do mês!
   const linhasFolhaMes = useMemo(() => {
     return funcionarios
       .filter((f) => f.status === 'ATIVO')
       .map((func) => {
         const folhaSalva = folhas.find((fl) => fl.funcionarioId === func.id);
         const vendasAuto = obterVendasSistemaColaborador(func);
+        const cfgInd = individualConfigState.configs[func.id];
+
+        // Se o colaborador foi configurado na aba "Configuração", recalcula sempre em tempo real
+        if (cfgInd) {
+          const resolvedStoreId =
+            cfgInd.storeId ||
+            func.store_id ||
+            resolveSaleStore({ vendedor: func.nome }, perfisSistema).storeId;
+          const configLoja = obterConfigParaLoja(resolvedStoreId);
+          const varsSalvas = folhaSalva?.variaveisEntrada;
+
+          const adicionaisSalvos = [
+            ...((varsSalvas?.comissoesDetalhadas || []).map((c, idx) => ({
+              id: c.id || `add-${idx}`,
+              descricao: c.nome || 'Adicional',
+              valor: Number(c.valor) || 0,
+            }))),
+            ...((varsSalvas?.outrosProventos || 0) > 0
+              ? [
+                  {
+                    id: 'legacy-outros-prov',
+                    descricao: varsSalvas?.outrosProventosDescricao || 'Adicional',
+                    valor: Number(varsSalvas?.outrosProventos) || 0,
+                  },
+                ]
+              : []),
+            ...((varsSalvas?.bonusMetaBatida || varsSalvas?.bonusMetas || 0) > 0
+              ? [
+                  {
+                    id: 'legacy-bonus',
+                    descricao: 'Bônus / Meta',
+                    valor: Number(varsSalvas?.bonusMetaBatida || varsSalvas?.bonusMetas) || 0,
+                  },
+                ]
+              : []),
+          ];
+
+          const descontosSalvos = [
+            ...((varsSalvas?.descontosDetalhados || []).map((d, idx) => ({
+              id: d.id || `desc-${idx}`,
+              descricao: d.nome || 'Desconto / Vale',
+              valor: Number(d.valor) || 0,
+            }))),
+            ...((varsSalvas?.outrosDescontos || 0) > 0
+              ? [
+                  {
+                    id: 'legacy-outros-desc',
+                    descricao: varsSalvas?.outrosDescontosDescricao || 'Desconto / Vale',
+                    valor: Number(varsSalvas?.outrosDescontos) || 0,
+                  },
+                ]
+              : []),
+          ];
+
+          const qtdVendas = varsSalvas
+            ? Number(
+                cfgInd.temCaptacaoPropria
+                  ? varsSalvas.motosMarketingLoja
+                  : varsSalvas.motosVendidas
+              ) || 0
+            : cfgInd.tipoComissao === 'por_moto' || cfgInd.tipoComissao === 'faixa'
+              ? cfgInd.temCaptacaoPropria
+                ? Number(vendasAuto.motosMarketingLoja) || 0
+                : Number(vendasAuto.totalContratos || vendasAuto.motosVendidas) || 0
+              : 0;
+
+          const qtdCaptacaoPropria = varsSalvas
+            ? Number(varsSalvas.motosMarketingProprio) || 0
+            : cfgInd.temCaptacaoPropria
+              ? Number(vendasAuto.motosMarketingProprio) || 0
+              : 0;
+
+          const calcInd = calcularFolhaComConfigIndividual({
+            func,
+            config: cfgInd,
+            mesReferencia,
+            empresa: configLoja,
+            qtdVendas,
+            qtdCaptacaoPropria,
+            valorTotalVendido: varsSalvas
+              ? Number(varsSalvas.vendasTotalReais) || 0
+              : Number(vendasAuto.valorTotalVendido) || 0,
+            qtdMontagens: varsSalvas
+              ? Number(varsSalvas.motosMontadas) || 0
+              : Number(vendasAuto.motosMontadas) || 0,
+            qtdRevisoes: varsSalvas ? Number(varsSalvas.revisoesExecutadas) || 0 : 0,
+            qtdMotosLoja: varsSalvas
+              ? Number(varsSalvas.motosLojaGerente) || 0
+              : Number(vendasAuto.motosLojaGerente) || 0,
+            adicionais: adicionaisSalvos,
+            descontos: descontosSalvos,
+            observacao: varsSalvas?.cadernoAnotacoes || '',
+          });
+
+          return {
+            funcionario: calcInd.funcionarioEfetivo,
+            folhaItem: folhaSalva || (null as FolhaMensalItem | null),
+            variaveis: calcInd.variaveis,
+            resultado: calcInd.resultado,
+            vendasSistema: vendasAuto,
+            salvoNoBanco: Boolean(folhaSalva),
+          };
+        }
 
         if (folhaSalva) {
           return {
@@ -331,7 +461,7 @@ export default function Payroll() {
           salvoNoBanco: false,
         };
       });
-  }, [funcionarios, folhas, obterVendasSistemaColaborador, obterConfigParaLoja, empresaHook, mesReferencia]);
+  }, [funcionarios, folhas, obterVendasSistemaColaborador, obterConfigParaLoja, empresaHook, mesReferencia, individualConfigState.configs]);
 
   // Relatório de Auditoria IA & Compliance CLT
   const relatorioIA = useMemo(() => {
@@ -369,6 +499,70 @@ export default function Payroll() {
         );
       })
     : linhasFolhaMes;
+
+  const funcionariosEscopoAtivo = useMemo(
+    () => linhasEscopoAtivo.map((l) => l.funcionario),
+    [linhasEscopoAtivo]
+  );
+
+  const handleSaveIndividualConfig = async (
+    func: FuncionarioConcessionaria,
+    config: ConfigIndividualColaborador
+  ) => {
+    const next: PayrollIndividualStoreState = {
+      version: 1,
+      updatedAt: new Date().toISOString(),
+      configs: {
+        ...individualConfigState.configs,
+        [func.id]: config,
+      },
+    };
+    setIndividualConfigState(next);
+    saveLocalIndividualConfigs(next);
+    void pushCloudIndividualConfigs(next);
+
+    // Sincroniza nome, CPF, cargo, unidade, PIX e salário base no cadastro do colaborador
+    if (func.rawEmployee) {
+      const mudouNome = Boolean(config.nome && config.nome.trim() !== func.nome);
+      const mudouCpf = config.cpf !== undefined && config.cpf.trim() !== (func.cpf || '');
+      const mudouCargo = Boolean(config.cargo && config.cargo !== func.cargo);
+      const mudouLoja = Boolean(config.storeId && config.storeId !== func.store_id);
+      const mudouPix = config.chavePix !== undefined && config.chavePix !== (func.chavePix || '');
+      const mudouSalario = Number(func.salarioBase) !== Number(config.salarioBase);
+      if (mudouNome || mudouCpf || mudouCargo || mudouLoja || mudouPix || mudouSalario) {
+        try {
+          await upsertEmployee.mutateAsync({
+            ...func.rawEmployee,
+            full_name: config.nome?.trim() || func.rawEmployee.full_name,
+            cpf: config.cpf !== undefined ? (config.cpf.trim() || null) : func.rawEmployee.cpf,
+            position: config.cargo || func.rawEmployee.position,
+            store_id: config.storeId || func.rawEmployee.store_id,
+            pix_key: config.chavePix !== undefined ? config.chavePix : func.rawEmployee.pix_key,
+            base_salary: config.salarioBase,
+          } as any);
+        } catch {
+          // mantém salvo localmente e na nuvem mesmo se a tabela employees bloquear
+        }
+      }
+    }
+  };
+
+  const handleSaveAllIndividualConfigs = async (
+    items: Array<{ func: FuncionarioConcessionaria; config: ConfigIndividualColaborador }>
+  ) => {
+    const nextConfigs = { ...individualConfigState.configs };
+    items.forEach(({ func, config }) => {
+      nextConfigs[func.id] = config;
+    });
+    const next: PayrollIndividualStoreState = {
+      version: 1,
+      updatedAt: new Date().toISOString(),
+      configs: nextConfigs,
+    };
+    setIndividualConfigState(next);
+    saveLocalIndividualConfigs(next);
+    void pushCloudIndividualConfigs(next);
+  };
 
   // Indicadores consolidados do mês (respeitam o modo Prévia Montes Claros + Minha!)
   const totalSalariosBrutos = linhasEscopoAtivo.reduce(
@@ -827,41 +1021,41 @@ export default function Payroll() {
                 ))}
               </SelectContent>
             </Select>
-
-            <div className="flex flex-wrap items-center rounded-lg border border-border bg-card p-1 gap-0.5">
-              {(
-                [
-                  { id: 'DASHBOARD', label: 'Folha Mensal', icon: BarChart3 },
-                  { id: 'LANCAMENTO_RAPIDO', label: 'Fim de Mês (Por Qtd)', icon: Zap },
-                  { id: 'FUNCIONARIOS', label: `Equipe (${funcionarios.length})`, icon: Users },
-                  { id: 'COMISSOES_CARGOS', label: 'Comissões por Cargo', icon: Briefcase },
-                  { id: 'CONFIG', label: 'Dados da Unidade', icon: Sliders },
-                  { id: 'ESPECIAIS', label: 'Férias, 13º e Rescisões', icon: Calendar },
-                ] as const
-              ).map((tab) => {
-                const Icon = tab.icon;
-                const active = abaPrincipal === tab.id;
-                return (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    onClick={() => setAbaPrincipal(tab.id)}
-                    className={cn(
-                      'flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap',
-                      active
-                        ? 'bg-primary text-primary-foreground'
-                        : 'text-muted-foreground hover:text-foreground hover:bg-muted/50',
-                    )}
-                  >
-                    <Icon className="w-3.5 h-3.5" />
-                    {tab.label}
-                  </button>
-                );
-              })}
-            </div>
           </div>
         }
       />
+
+      {/* Barra de navegação das abas em linha própria (evita esmagar o título e evita overflow horizontal) */}
+      <div className="flex flex-wrap items-center rounded-xl border border-border bg-card p-1 gap-1 shadow-xs">
+        {(
+          [
+            { id: 'DASHBOARD', label: 'Folha Mensal', icon: BarChart3 },
+            { id: 'LANCAMENTO_RAPIDO', label: 'Fechar Folha', icon: Zap },
+            { id: 'COMISSOES_CARGOS', label: `Configuração (${funcionarios.length})`, icon: Briefcase },
+            { id: 'CONFIG', label: 'Dados da Unidade', icon: Sliders },
+            { id: 'ESPECIAIS', label: 'Férias, 13º e Rescisões', icon: Calendar },
+          ] as const
+        ).map((tab) => {
+          const Icon = tab.icon;
+          const active = abaPrincipal === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => setAbaPrincipal(tab.id)}
+              className={cn(
+                'flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold transition-all whitespace-nowrap',
+                active
+                  ? 'bg-primary text-primary-foreground shadow-xs'
+                  : 'text-muted-foreground hover:text-foreground hover:bg-muted/60',
+              )}
+            >
+              <Icon className="w-3.5 h-3.5 shrink-0" />
+              {tab.label}
+            </button>
+          );
+        })}
+      </div>
 
       {modoPreviaMocEMinha && (
         <div className="rounded-2xl border border-emerald-500/40 bg-emerald-500/8 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
@@ -1417,67 +1611,58 @@ export default function Payroll() {
       )}
 
       {/* ============================================================ */}
-      {/* ABA: LANÇAMENTO RÁPIDO DE FIM DE MÊS (POR QUANTIDADE)       */}
+      {/* ABA: FECHAR FOLHA DO MÊS (QTD DE VENDAS + ADICIONAIS NA HORA) */}
       {/* ============================================================ */}
       {abaPrincipal === 'LANCAMENTO_RAPIDO' && (
-        <ErrorBoundary fallbackTitle="Erro ao carregar o lançamento rápido de fim de mês">
+        <ErrorBoundary fallbackTitle="Erro ao carregar o fechamento da folha">
           <TabTransition isLoading={loading && funcionarios.length === 0} skeletonType="table">
-            <LancamentoRapidoFimDeMes
-              funcionarios={funcionarios}
+            <FechamentoSimplesFolha
+              funcionarios={funcionariosEscopoAtivo}
               folhas={folhas}
               empresa={empresaHook}
               obterConfigParaLoja={obterConfigParaLoja}
               obterVendasSistemaColaborador={obterVendasSistemaColaborador}
-              stores={stores}
+              savedConfigs={individualConfigState.configs}
               mesReferencia={mesReferencia}
               onSalvarFolha={salvarFolhaFuncionario}
               onAbrirHolerite={setHoleriteSelecionado}
-              vendasMes={vendasMes}
+              onIrParaConfigIndividual={() => setAbaPrincipal('COMISSOES_CARGOS')}
             />
           </TabTransition>
         </ErrorBoundary>
       )}
 
       {/* ============================================================ */}
-      {/* 2. ABA DE GESTÃO DE COLABORADORES */}
+      {/* 2.5 ABA UNIFICADA: CONFIGURAÇÃO (EQUIPE, CARGOS & REGRAS)     */}
       {/* ============================================================ */}
-      {abaPrincipal === 'FUNCIONARIOS' && (
-        <ErrorBoundary fallbackTitle="Erro ao carregar a gestão de colaboradores">
-          <TabTransition isLoading={loading && funcionarios.length === 0} skeletonType="table">
-            <GestaoFuncionarios
-              funcionarios={funcionarios}
-              folhas={folhas}
-              stores={stores}
-              perfisSistema={perfisSistema}
-              onSincronizarEquipe={sincronizarEquipeDoSistema}
-              empresa={empresaHook}
-              obterConfigParaLoja={obterConfigParaLoja}
-              onAbrirConfigCargos={() => setAbaPrincipal('COMISSOES_CARGOS')}
-              cargoInicialParaCadastro={cargoInicialCadastro}
-              onLimparCargoInicial={() => setCargoInicialCadastro(null)}
-            />
-          </TabTransition>
-        </ErrorBoundary>
-      )}
-
-      {/* ============================================================ */}
-      {/* 2.5 ABA DEDICADA: CONFIGURAÇÃO DE COMISSÕES POR CARGO         */}
-      {/* ============================================================ */}
-      {abaPrincipal === 'COMISSOES_CARGOS' && (
-        <ErrorBoundary fallbackTitle="Erro ao carregar as configurações de comissão por cargo">
+      {(abaPrincipal === 'COMISSOES_CARGOS' || abaPrincipal === 'FUNCIONARIOS') && (
+        <ErrorBoundary fallbackTitle="Erro ao carregar as configurações da equipe">
           <TabTransition isLoading={false} skeletonType="cards">
-            <ConfigComissoesCargoTab
-              empresa={empresaHook}
+            <ConfigIndividualColaboradoresTab
+              funcionarios={funcionariosEscopoAtivo}
               stores={stores}
-              selectedStoreId={selectedStoreId}
-              onSelectStoreId={setSelectedStoreId}
-              onSalvarConfig={salvarEmpresaConfig}
-              funcionarios={funcionarios}
-              onAtualizarFuncionario={(payload) => upsertEmployee.mutateAsync(payload)}
-              onAbrirCadastroComCargo={(cargoId) => {
-                setCargoInicialCadastro(cargoId);
-                setAbaPrincipal('FUNCIONARIOS');
+              empresa={empresaHook}
+              savedConfigs={individualConfigState.configs}
+              onSaveConfig={handleSaveIndividualConfig}
+              onSaveAllConfigs={handleSaveAllIndividualConfigs}
+              onSincronizarEquipe={sincronizarEquipeDoSistema}
+              onCriarColaborador={async (novo) => {
+                await upsertEmployee.mutateAsync({
+                  full_name: novo.full_name,
+                  position: novo.position,
+                  role: novo.position.toLowerCase().includes('gerent')
+                    ? 'gerente'
+                    : novo.position.toLowerCase().includes('mec')
+                      ? 'mecanico'
+                      : 'vendedor',
+                  store_id: novo.store_id,
+                  base_salary: novo.base_salary,
+                  cpf: novo.cpf || null,
+                  pix_key: novo.pix_key || null,
+                  is_active: true,
+                } as any);
               }}
+              onIrParaFechamento={() => setAbaPrincipal('LANCAMENTO_RAPIDO')}
             />
           </TabTransition>
         </ErrorBoundary>
@@ -2232,6 +2417,17 @@ export default function Payroll() {
                 ?.rawPayslip?.payment_date ||
               holeriteSelecionado.rawPayslip?.payment_date ||
               null,
+            onEditarVariaveis: () => {
+              const func = holeriteSelecionado.funcionario;
+              if (!func) return;
+              const itemAtual = folhas.find((f) => f.funcionarioId === func.id) || null;
+              const varsAtuais = holeriteSelecionado.variaveis || itemAtual?.variaveisEntrada || {};
+              setHoleriteSelecionado(null);
+              setColaboradorLancamento({
+                funcionario: func,
+                variaveisIniciais: varsAtuais,
+              });
+            },
             onTogglePago: () => {
               const funcId = holeriteSelecionado.funcionario?.id;
               const itemAtual =
@@ -2308,10 +2504,43 @@ export default function Payroll() {
             if (colaboradorLancamento?.funcionario) {
               await salvarFolhaFuncionario(colaboradorLancamento.funcionario, vars);
               toast({
-                title: 'Folha atualizada',
+                title: 'Contracheque atualizado',
                 description: `Lançamentos de ${colaboradorLancamento.funcionario.nome} salvos.`,
               });
             }
+          }}
+          onSalvarEAbrirHolerite={async (vars) => {
+            const func = colaboradorLancamento?.funcionario;
+            if (!func) return;
+            const saved = await salvarFolhaFuncionario(func, vars);
+            const resolvedStoreId =
+              func.store_id || resolveSaleStore({ vendedor: func.nome }, perfisSistema).storeId;
+            const cfgLoja = obterConfigParaLoja(resolvedStoreId);
+            const regrasParaCalc =
+              cfgLoja.regrasPorCargo?.[func.cargoId]?.faixasMotos || cfgLoja.regrasComissao;
+            const folhaCalculada =
+              (saved as any)?.folha ||
+              calcularFolhaFuncionario({
+                funcionario: { ...func, regimeEmpresa: cfgLoja.regimeTributario },
+                mesReferencia,
+                regrasComissao: regrasParaCalc,
+                ...vars,
+                optanteVT: Boolean(func.optanteVT),
+                custoValeTransporte: Number(func.custoPassagemMensal) || 0,
+                descontoValeRefeicao: Number(func.descontoValeRefeicao) || 0,
+                descontoPlanoSaude: Number(func.descontoPlanoSaude) || 0,
+              });
+            toast({
+              title: 'Contracheque salvo!',
+              description: `Abrindo o contracheque atualizado de ${func.nome}.`,
+            });
+            setHoleriteSelecionado({
+              empresa: cfgLoja,
+              funcionario: { ...func, store_id: resolvedStoreId },
+              folha: folhaCalculada,
+              variaveis: vars,
+              rawPayslip: (saved as any)?.rawPayslip || null,
+            });
           }}
           onClose={() => setColaboradorLancamento(null)}
         />

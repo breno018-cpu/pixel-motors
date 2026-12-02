@@ -163,6 +163,13 @@ export interface ComissaoDetalhadaItem {
   observacao?: string; // Anotações do caderno (detalhes do cliente, proposta, etc.)
 }
 
+export interface DescontoDetalhadoItem {
+  id?: string;
+  nome: string;
+  referencia?: string;
+  valor: number;
+}
+
 export interface VariaveisFolhaEntrada {
   motosVendidas?: number;
   motosMarketingLoja?: number;
@@ -212,6 +219,7 @@ export interface VariaveisFolhaEntrada {
   comissaoTreinamentoDescricao?: string;
   outrosDescontos?: number;
   outrosDescontosDescricao?: string;
+  descontosDetalhados?: DescontoDetalhadoItem[];
   pensaoAlimenticia?: number;
 }
 
@@ -1033,6 +1041,7 @@ export function calcularFolhaFuncionario(dados: {
     retornoDescricao = '',
     outrosDescontos = 0,
     outrosDescontosDescricao = '',
+    descontosDetalhados = [],
     pensaoAlimenticia = 0,
     comissaoTreinamento = 0,
     comissaoTreinamentoDescricao = '',
@@ -1132,8 +1141,21 @@ export function calcularFolhaFuncionario(dados: {
     comissaoTreinamentoValor
   ).toFixed(2);
 
+  const cargoLower = String(funcionario.cargo || funcionario.position || '').toLowerCase();
+  const deptoUpper = String(funcionario.departamento || '').toUpperCase();
+  const roleLower = String(funcionario.role || '').toLowerCase();
+
   const isTerceirizado =
-    funcionario.tipoContrato === 'TERCEIRIZADO' || funcionario.tipoContrato === 'PJ';
+    funcionario.tipoContrato === 'TERCEIRIZADO' ||
+    funcionario.tipoContrato === 'PJ' ||
+    cargoLower.includes('terceirizad');
+
+  const isVendedorCLT =
+    !isTerceirizado &&
+    (deptoUpper === 'VENDAS' ||
+      cargoLower.includes('vend') ||
+      cargoLower.includes('consultor') ||
+      roleLower.includes('vendedor'));
 
   const devePagarDSRComissao = isTerceirizado
     ? false
@@ -1192,21 +1214,24 @@ export function calcularFolhaFuncionario(dados: {
     gastosDiversosValor
   ).toFixed(2);
 
-  // Base de Cálculo INSS
+  // Base de Cálculo INSS / IRRF / FGTS
+  // Regra da concessionária: para Vendedores CLT fichados, INSS, IRRF, FGTS e demais encargos incidem APENAS sobre o salário fixo!
   const baseINSS = isTerceirizado
     ? 0
-    : Math.max(
-        0,
-        +(
-          totalProventos -
-          ajudaDeCustoValor -
-          reembolsoDespesasValor -
-          gastosDiversosValor -
-          valorFaltas -
-          valorAtrasos -
-          dsrPerdidoFaltas
-        ).toFixed(2),
-      );
+    : isVendedorCLT
+      ? Math.max(0, +(salarioBase - valorFaltas - valorAtrasos - dsrPerdidoFaltas).toFixed(2))
+      : Math.max(
+          0,
+          +(
+            totalProventos -
+            ajudaDeCustoValor -
+            reembolsoDespesasValor -
+            gastosDiversosValor -
+            valorFaltas -
+            valorAtrasos -
+            dsrPerdidoFaltas
+          ).toFixed(2),
+        );
 
   const deveCobrarINSS = isTerceirizado
     ? false
@@ -1285,6 +1310,15 @@ export function calcularFolhaFuncionario(dados: {
       tipo: 'OUTROS' as const,
       valor: +Number(outrosDescontos).toFixed(2),
     },
+    ...(Array.isArray(descontosDetalhados)
+      ? descontosDetalhados
+          .filter((d) => Number(d?.valor) > 0)
+          .map((d) => ({
+            rubrica: d.nome?.trim() || 'Desconto Avulso',
+            tipo: 'OUTROS' as const,
+            valor: +Number(d.valor).toFixed(2),
+          }))
+      : []),
   ].filter((d) => d.valor > 0);
 
   const totalDescontos = +listaDescontos.reduce((acc, curr) => acc + curr.valor, 0).toFixed(2);

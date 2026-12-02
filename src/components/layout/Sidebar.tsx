@@ -67,8 +67,29 @@ export function Sidebar() {
   const { toast } = useToast();
   const isMobile = useIsMobile();
 
+  const asideRef = useRef<HTMLElement | null>(null);
   const desktopNavRef = useRef<HTMLElement | null>(null);
   const mobileNavRef = useRef<HTMLElement | null>(null);
+
+  // Impede que a rolagem do mouse na barra lateral (no topo/rodapé ou ao bater no limite do menu) vaze para a página aberta
+  useEffect(() => {
+    const aside = asideRef.current;
+    if (!aside) return;
+    const onWheel = (e: WheelEvent) => {
+      const nav = desktopNavRef.current;
+      if (!nav || !nav.contains(e.target as Node)) {
+        e.preventDefault();
+        return;
+      }
+      const atTop = nav.scrollTop <= 0;
+      const atBottom = nav.scrollTop + nav.clientHeight >= nav.scrollHeight - 1;
+      if ((e.deltaY < 0 && atTop) || (e.deltaY > 0 && atBottom)) {
+        e.preventDefault();
+      }
+    };
+    aside.addEventListener('wheel', onWheel, { passive: false });
+    return () => aside.removeEventListener('wheel', onWheel);
+  }, [isMobile]);
 
   // Restaura a posição da rolagem exatamente onde o usuário deixou, sem pular para o topo
   const restoreSidebarScroll = () => {
@@ -264,7 +285,7 @@ export function Sidebar() {
             } catch {}
           }
         }}
-        className="flex-1 p-2 space-y-2 overflow-y-auto w-full max-w-full overflow-x-hidden"
+        className="flex-1 p-2 space-y-2 overflow-y-auto overscroll-none w-full max-w-full overflow-x-hidden"
       >
         {SIDEBAR_GROUPS.map((group) => {
           const items = menuItems.filter((i) => i.group === group.key);
@@ -379,7 +400,7 @@ export function Sidebar() {
     return (
       <>
         <Sheet open={mobileOpen} onOpenChange={setMobileOpen}>
-          <SheetContent side="left" className="p-0 w-[280px] bg-sidebar border-sidebar-border">
+          <SheetContent side="left" className="p-0 w-[280px] bg-sidebar border-sidebar-border overscroll-none">
             <SheetHeader className="sr-only">
               <SheetTitle>Menu de Navegação</SheetTitle>
             </SheetHeader>
@@ -393,11 +414,12 @@ export function Sidebar() {
     );
   }
 
-  // Desktop: fixed sidebar com expo-glass-sidebar
+  // Desktop: fixed sidebar com expo-glass-sidebar e isolamento estrito de rolagem (nunca vaza scroll para a página aberta)
   return (
     <aside 
+      ref={asideRef}
       className={cn(
-        "fixed left-0 top-0 h-screen expo-glass-sidebar transition-all duration-200 z-50 flex flex-col",
+        "fixed left-0 top-0 h-screen expo-glass-sidebar transition-all duration-200 z-50 flex flex-col overscroll-none",
         collapsed ? "w-16" : "w-56"
       )}
     >

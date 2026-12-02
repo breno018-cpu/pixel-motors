@@ -460,9 +460,25 @@ function applySegmentFont(doc: jsPDF, segment: Pick<TextSegment, 'bold' | 'itali
   doc.setFont('helvetica', getFontStyle(segment));
 }
 
+function measureSingleSpaceWidth(doc: jsPDF, fontSize: number): number {
+  const w = doc.getTextWidth('a b') - doc.getTextWidth('ab');
+  return Math.max(w * 1.3, fontSize * 0.125);
+}
+
 function measureSegmentText(doc: jsPDF, segment: TextSegment, text: string): number {
   applySegmentFont(doc, segment);
-  return doc.getTextWidth(text);
+  if (!text) return 0;
+  const leadingSpaces = text.match(/^ +/)?.[0].length ?? 0;
+  const trailingSpaces = leadingSpaces === text.length ? 0 : (text.match(/ +$/)?.[0].length ?? 0);
+  const core = text.slice(leadingSpaces, text.length - trailingSpaces);
+  // Compensa ligeira diferença de largura entre Helvetica AFM (jsPDF) e Arial/Helvetica do navegador em strings longas/negrito
+  const driftFactor = segment.bold ? 1.018 : 1.01;
+  const coreWidth = core ? doc.getTextWidth(core) * driftFactor : 0;
+  if (leadingSpaces === 0 && trailingSpaces === 0) {
+    return coreWidth;
+  }
+  const spaceWidth = measureSingleSpaceWidth(doc, segment.fontSize);
+  return coreWidth + (leadingSpaces + trailingSpaces) * spaceWidth;
 }
 
 function hasSameFormatting(a: TextSegment, b: TextSegment): boolean {
@@ -661,8 +677,15 @@ function renderRichLines(doc: jsPDF, lines: RichLine[], startY: number, margin: 
         const [r, g, b] = hexToRgb(segment.color);
         doc.setTextColor(r, g, b);
 
-        doc.text(segment.text, x, y);
         const segmentWidth = measureSegmentText(doc, segment, segment.text);
+        const trimmedStart = segment.text.replace(/^ +/, '');
+        const leadingCount = segment.text.length - trimmedStart.length;
+        const spaceW = leadingCount > 0 ? measureSingleSpaceWidth(doc, segment.fontSize) : 0;
+        const printable = trimmedStart.replace(/ +$/, '');
+
+        if (printable) {
+          doc.text(printable, x + leadingCount * spaceW, y);
+        }
 
         if (segment.underline) {
           doc.setDrawColor(r, g, b);
@@ -713,9 +736,9 @@ function renderSignatureBlock(
 
   if (beforeText) {
     currentY = renderRichContent(doc, beforeText, currentY, margin, contentWidth, 9.5);
-    currentY += 6;
+    currentY += 3;
   } else {
-    currentY += 4;
+    currentY += 2;
   }
 
   // Parse signature columns: LEFT_LABEL|LEFT_SUB||RIGHT_LABEL|RIGHT_SUB
@@ -725,9 +748,9 @@ function renderSignatureBlock(
   if (columns.length < 2) return { handled: false, nextY: y, remainingText: text };
 
   const pageHeight = doc.internal.pageSize.getHeight();
-  const sigBlockHeight = 22;
+  const sigBlockHeight = 16;
 
-  if (currentY + sigBlockHeight > pageHeight - 20) {
+  if (currentY + sigBlockHeight > pageHeight - 17) {
     doc.addPage();
     currentY = margin;
   }
@@ -739,7 +762,7 @@ function renderSignatureBlock(
   const leftCenterX = margin + colWidth / 2;
   const rightCenterX = margin + colWidth + colWidth / 2;
 
-  const lineY = currentY + 8;
+  const lineY = currentY + 6;
 
   doc.setDrawColor(80, 80, 80);
   doc.setLineWidth(0.3);
@@ -870,13 +893,30 @@ export function generateContractFromTemplate(data: ContractGenerationData): jsPD
 
   const template = data.template;
 
-  // Logo (top centered)
+  // Logo (top centered — preserva proporção real 1:1 para PNG circular ou 16:9 para JPEG horizontal)
   if (template.logo_data_url) {
     try {
-      const logoH = 18;
-      const logoW = 40;
-      doc.addImage(template.logo_data_url, 'PNG', (pageWidth - logoW) / 2, y, logoW, logoH, undefined, 'FAST');
-      y += logoH + 4;
+      const isJpeg = template.logo_data_url.startsWith('data:image/jpeg') || template.logo_data_url.startsWith('data:image/jpg');
+      const imgFmt = isJpeg ? 'JPEG' : 'PNG';
+      let logoW = isJpeg ? 62 : 24;
+      let logoH = isJpeg ? 34.8 : 24;
+      try {
+        const props = doc.getImageProperties(template.logo_data_url);
+        if (props?.width && props?.height) {
+          const ratio = props.width / props.height;
+          if (ratio > 1.35) {
+            logoH = 18;
+            logoW = Math.min(58, logoH * ratio);
+          } else {
+            logoH = 21;
+            logoW = logoH * ratio;
+          }
+        }
+      } catch {
+        // usa dimensões padrão
+      }
+      doc.addImage(template.logo_data_url, imgFmt, (pageWidth - logoW) / 2, Math.max(8, y - 4), logoW, logoH, undefined, 'FAST');
+      y += logoH + 1;
     } catch { /* ignore invalid image */ }
   }
 
@@ -1001,7 +1041,7 @@ export function generateContractFromTemplate(data: ContractGenerationData): jsPD
   if (template.clauses_content) {
     const clausesText = replaceVariables(template.clauses_content, data);
     y = renderRichContent(doc, clausesText, y, margin, contentWidth, 9);
-    y += 4;
+    y += 2;
   }
 
   // Optional Clauses (dynamic, selected at sale finalization)
@@ -1028,7 +1068,7 @@ export function generateContractFromTemplate(data: ContractGenerationData): jsPD
 
   // Signature
   if (template.signature_content) {
-    if (y > doc.internal.pageSize.getHeight() - 45) {
+    if (y > doc.internal.pageSize.getHeight() - 36) {
       doc.addPage();
       y = margin;
     }
@@ -1090,15 +1130,20 @@ function applyOverlays(doc: jsPDF, template: ContractGenerationData['template'])
 
   for (let i = 1; i <= pageCount; i++) {
     doc.setPage(i);
-    const watermark = template.watermark_data_url || DEFAULT_CONTRACT_WATERMARK;
+    const watermark =
+      template.watermark_data_url === null
+        ? null
+        : template.watermark_data_url || DEFAULT_CONTRACT_WATERMARK;
     if (watermark) {
       try {
+        const isJpeg = watermark.startsWith('data:image/jpeg') || watermark.startsWith('data:image/jpg');
+        const imgFmt = isJpeg ? 'JPEG' : 'PNG';
         const opacity = Math.max(0.03, Math.min(0.5, Number(template.watermark_opacity ?? 0.1)));
         const gs = (doc as any).GState ? new (doc as any).GState({ opacity }) : null;
         if (gs) (doc as any).setGState(gs);
-        const w = pageWidth * 0.6;
-        const h = w;
-        doc.addImage(watermark, 'PNG', (pageWidth - w) / 2, (pageHeight - h) / 2, w, h, undefined, 'FAST');
+        const w = isJpeg ? pageWidth * 0.72 : pageWidth * 0.6;
+        const h = isJpeg ? w * (9 / 16) : w;
+        doc.addImage(watermark, imgFmt, (pageWidth - w) / 2, (pageHeight - h) / 2, w, h, undefined, 'FAST');
         if (gs) {
           const reset = new (doc as any).GState({ opacity: 1 });
           (doc as any).setGState(reset);

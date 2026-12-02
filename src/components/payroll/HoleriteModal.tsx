@@ -1,4 +1,5 @@
 import React, { useRef, useState, useMemo, useEffect } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Printer,
   Download,
@@ -15,6 +16,7 @@ import {
   Save,
   Image as ImageIcon,
   ExternalLink,
+  Pencil,
 } from 'lucide-react';
 import html2canvas from 'html2canvas';
 import jsPDF from 'jspdf';
@@ -24,7 +26,7 @@ import {
   sanitizarResultadoFolha,
 } from '@/lib/folhaCalculos';
 import { FuncionarioConcessionaria } from '@/hooks/useFolhaConcessionaria';
-import { useStores, DEFAULT_DEALERSHIP_STORES } from '@/hooks/useStores';
+import { useStores, DEFAULT_DEALERSHIP_STORES, STORE_DIVINOPOLIS_UUID, STORE_MONTESCLAROS_UUID, STORE_MONTESCLAROS_MULTIMARCAS_UUID } from '@/hooks/useStores';
 import { resolveSaleStore } from '@/lib/storeResolution';
 import { supabase } from '@/integrations/supabase/client';
 import { Button } from '@/components/ui/button';
@@ -49,6 +51,7 @@ export interface HoleriteModalProps {
     isPago?: boolean;
     dataPagamento?: string | null;
     onTogglePago?: () => void;
+    onEditarVariaveis?: () => void;
     onDownloadPdf?: () => void;
     onSendWhatsapp?: () => void;
     onSalvarEmpresa?: (config: Partial<EmpresaFolhaConfig>) => Promise<void> | void;
@@ -304,6 +307,7 @@ function HoleriteModalContent({ dados, onClose }: HoleriteModalProps) {
     isPago,
     dataPagamento,
     onTogglePago,
+    onEditarVariaveis,
     onDownloadPdf,
     onSendWhatsapp,
     onSalvarEmpresa,
@@ -325,13 +329,44 @@ function HoleriteModalContent({ dados, onClose }: HoleriteModalProps) {
   }, [funcionario]);
 
   // 2. Busca os dados cadastrais da concessionária diretamente de Organização (stores)
+  //    Garante separação estrita entre Shineray Montes Claros e L1MA Motors Multimarcas
   const lojaOrganizacao = useMemo(() => {
+    const cleanId = (storeIdFuncionario || '').toLowerCase().trim();
+    const isMulti =
+      cleanId === STORE_MONTESCLAROS_MULTIMARCAS_UUID ||
+      cleanId === 'store-multimarcas' ||
+      cleanId.includes('multimarcas');
+    const isMoc =
+      !isMulti &&
+      (cleanId === STORE_MONTESCLAROS_UUID ||
+        cleanId === 'store-montesclaros' ||
+        cleanId.includes('montes'));
+
+    const notMulti = (s: { id?: string; name?: string }) =>
+      s.id !== STORE_MONTESCLAROS_MULTIMARCAS_UUID &&
+      !(s.name || '').toLowerCase().includes('multimarcas') &&
+      !(s.name || '').toLowerCase().includes('seminovos');
+
+    if (isMulti) {
+      return (
+        stores.find((s) => s.id === STORE_MONTESCLAROS_MULTIMARCAS_UUID) ||
+        stores.find((s) => (s.name || '').toLowerCase().includes('multimarcas')) ||
+        DEFAULT_DEALERSHIP_STORES[2]
+      );
+    }
+    if (isMoc) {
+      return (
+        stores.find((s) => s.id === STORE_MONTESCLAROS_UUID) ||
+        stores.find((s) => notMulti(s) && ((s.name || '').toLowerCase().includes('montes') || (s.city || '').toLowerCase().includes('montes'))) ||
+        DEFAULT_DEALERSHIP_STORES[1]
+      );
+    }
     return (
       stores.find((s) => s.id === storeIdFuncionario) ||
+      stores.find((s) => s.id === STORE_DIVINOPOLIS_UUID) ||
+      stores.find((s) => notMulti(s) && ((s.name || '').toLowerCase().includes('divin') || (s.city || '').toLowerCase().includes('divin'))) ||
       stores.find((s) => s.id === empresaInicial?.storeId) ||
-      (storeIdFuncionario === 'store-montesclaros'
-        ? stores.find((s) => s.city?.toLowerCase().includes('montes')) || DEFAULT_DEALERSHIP_STORES[1]
-        : stores.find((s) => s.city?.toLowerCase().includes('divin')) || DEFAULT_DEALERSHIP_STORES[0])
+      DEFAULT_DEALERSHIP_STORES[0]
     );
   }, [stores, storeIdFuncionario, empresaInicial]);
 
@@ -487,61 +522,325 @@ function HoleriteModalContent({ dados, onClose }: HoleriteModalProps) {
     }
   };
 
-  // EXPORTAÇÃO EM PDF OFICIAL PADRÃO A4
+  // EXPORTAÇÃO EM PDF VETORIAL OFICIAL PADRÃO A4 (100% nítido, sem cortes e sem borrão de html2canvas)
   const handleDownloadPdf = async () => {
-    if (!holeriteRef.current) {
-      if (onDownloadPdf) onDownloadPdf();
-      return;
-    }
-
     try {
       setBaixandoPdf(true);
-      toast({
-        title: 'Gerando PDF oficial...',
-        description: 'Estruturando o documento com proporção A4 padrão contábil.',
-      });
+      const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+      const pageW = doc.internal.pageSize.getWidth(); // 210
+      const margin = 12;
+      const contentW = pageW - margin * 2; // 186
+      let y = 12;
 
-      const element = holeriteRef.current;
-
-      const canvas = await html2canvas(element, {
-        scale: 2.5,
-        useCORS: true,
-        logging: false,
-        backgroundColor: '#ffffff',
-        windowWidth: 840,
-        scrollY: 0,
-        scrollX: 0,
-      });
-
-      const imgData = canvas.toDataURL('image/jpeg', 0.98);
-      const pdf = new jsPDF({
-        orientation: 'portrait',
-        unit: 'mm',
-        format: 'a4',
-      });
-
-      const pdfWidth = pdf.internal.pageSize.getWidth();
-      const pdfHeight = pdf.internal.pageSize.getHeight();
-      const margin = 8;
-      const printableWidth = pdfWidth - margin * 2;
-      const imgHeight = (canvas.height * printableWidth) / canvas.width;
-
-      if (imgHeight <= pdfHeight - margin * 2) {
-        pdf.addImage(imgData, 'JPEG', margin, margin, printableWidth, imgHeight);
-      } else {
-        let heightLeft = imgHeight;
-        let position = margin;
-
-        pdf.addImage(imgData, 'JPEG', margin, position, printableWidth, imgHeight);
-        heightLeft -= (pdfHeight - margin * 2);
-
-        while (heightLeft > 0) {
-          position = margin - (imgHeight - heightLeft);
-          pdf.addPage();
-          pdf.addImage(imgData, 'JPEG', margin, position, printableWidth, imgHeight);
-          heightLeft -= (pdfHeight - margin * 2);
+      const drawBox = (bx: number, by: number, bw: number, bh: number, fill?: [number, number, number]) => {
+        if (fill) {
+          doc.setFillColor(...fill);
+          doc.rect(bx, by, bw, bh, 'F');
         }
+        doc.setDrawColor(30, 41, 59);
+        doc.setLineWidth(0.35);
+        doc.rect(bx, by, bw, bh);
+      };
+
+      // 1. Cabeçalho Empresa + Competência
+      const headerH = 24;
+      drawBox(margin, y, contentW, headerH);
+      const rightBoxW = 62;
+      doc.line(margin + contentW - rightBoxW, y, margin + contentW - rightBoxW, y + headerH);
+
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(10.5);
+      doc.setTextColor(15, 23, 42);
+      const razao = (empresaState.razaoSocial || 'CONCESSIONÁRIA DE MOTOCICLETAS LTDA').toUpperCase();
+      doc.text(doc.splitTextToSize(razao, contentW - rightBoxW - 6)[0] || razao, margin + 3, y + 6);
+
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(8);
+      doc.setTextColor(51, 65, 85);
+      const cnpjTel = [
+        `CNPJ: ${empresaState.cnpj || 'Não informado'}`,
+        empresaState.telefone ? `Tel: ${empresaState.telefone}` : '',
+      ].filter(Boolean).join('   •   ');
+      doc.text(cnpjTel, margin + 3, y + 11.5);
+
+      const endStr = [
+        empresaState.endereco,
+        empresaState.cidade ? `${empresaState.cidade}${empresaState.uf ? `/${empresaState.uf}` : ''}` : '',
+      ].filter(Boolean).join(' — ');
+      if (endStr) {
+        doc.setFontSize(7.5);
+        doc.text(doc.splitTextToSize(endStr, contentW - rightBoxW - 6)[0] || endStr, margin + 3, y + 16.5);
       }
+
+      // Caixa direita do cabeçalho (Título + Competência)
+      doc.setFillColor(15, 23, 42);
+      doc.rect(margin + contentW - rightBoxW, y, rightBoxW, 8, 'F');
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(7.5);
+      doc.setTextColor(255, 255, 255);
+      doc.text(
+        isTerceiro ? 'DEMONSTRATIVO DE SERVIÇOS' : 'RECIBO DE PAGAMENTO',
+        margin + contentW - rightBoxW / 2,
+        y + 5.2,
+        { align: 'center' }
+      );
+      doc.setFontSize(7);
+      doc.setTextColor(100, 116, 139);
+      doc.text('COMPETÊNCIA', margin + contentW - rightBoxW / 2, y + 12.5, { align: 'center' });
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(11);
+      doc.setTextColor(15, 23, 42);
+      doc.text(String(folha.mesReferencia || '—'), margin + contentW - rightBoxW / 2, y + 18.5, { align: 'center' });
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(6.5);
+      doc.setTextColor(100, 116, 139);
+      doc.text(
+        isTerceiro ? 'Via do Prestador' : 'Via do Colaborador',
+        margin + contentW - rightBoxW / 2,
+        y + 22.2,
+        { align: 'center' }
+      );
+
+      y += headerH + 3;
+
+      // 2. Dados do Colaborador
+      const idH = 18;
+      drawBox(margin, y, contentW, idH, [248, 250, 252]);
+      doc.setDrawColor(203, 213, 225);
+      doc.setLineWidth(0.2);
+      doc.line(margin, y + 9, margin + contentW, y + 9);
+
+      const drawField = (fx: number, fy: number, label: string, val: string, maxW: number, boldVal = true) => {
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(6.2);
+        doc.setTextColor(100, 116, 139);
+        doc.text(label.toUpperCase(), fx, fy + 3);
+        doc.setFont('helvetica', boldVal ? 'bold' : 'normal');
+        doc.setFontSize(8.5);
+        doc.setTextColor(15, 23, 42);
+        doc.text(doc.splitTextToSize(val || '—', maxW)[0] || '—', fx, fy + 7.2);
+      };
+
+      drawField(margin + 2.5, y, 'Matrícula', matriculaFuncionario, 24);
+      drawField(margin + 28, y, isTerceiro ? 'Prestador' : 'Nome do Colaborador', nomeFuncionario, 100);
+      drawField(margin + 132, y, 'CPF', cpfFuncionario, 50);
+
+      drawField(margin + 2.5, y + 9, 'Cargo / Função', cargoFuncionario, 70);
+      drawField(margin + 76, y + 9, 'Departamento', setorFuncionario, 52);
+      drawField(margin + 132, y + 9, isTerceiro ? 'Vínculo' : 'Admissão', isTerceiro ? 'Contrato PJ' : dataAdmissao, 50, false);
+
+      y += idH + 3;
+
+      // 3. Tabela de Proventos e Descontos
+      const colCod = margin;
+      const colDesc = margin + 15;
+      const colRef = margin + 108;
+      const colProv = margin + 134;
+      const colDescVal = margin + 160;
+      const colEnd = margin + contentW;
+
+      // Header tabela
+      doc.setFillColor(241, 245, 249);
+      doc.rect(margin, y, contentW, 7, 'F');
+      doc.setDrawColor(30, 41, 59);
+      doc.setLineWidth(0.35);
+      doc.rect(margin, y, contentW, 7);
+
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(7.2);
+      doc.setTextColor(15, 23, 42);
+      doc.text('CÓD.', colCod + 7.5, y + 4.6, { align: 'center' });
+      doc.text('DESCRIÇÃO DOS VENCIMENTOS / DESCONTOS', colDesc + 2, y + 4.6);
+      doc.text('REFERÊNCIA', colRef + 13, y + 4.6, { align: 'center' });
+      doc.text('PROVENTOS (R$)', colDescVal - 2, y + 4.6, { align: 'right' });
+      doc.text('DESCONTOS (R$)', colEnd - 2, y + 4.6, { align: 'right' });
+
+      y += 7;
+      const tableStartY = y;
+      const rowH = 6.2;
+      const minRows = 9;
+      const totalRows = Math.max(minRows, linhasTabela.length);
+
+      for (let i = 0; i < totalRows; i++) {
+        const row = linhasTabela[i];
+        if (i % 2 === 1) {
+          doc.setFillColor(250, 251, 252);
+          doc.rect(margin + 0.2, y, contentW - 0.4, rowH, 'F');
+        }
+        if (row) {
+          doc.setFont('helvetica', 'normal');
+          doc.setFontSize(7.5);
+          doc.setTextColor(100, 116, 139);
+          doc.text(row.codigo, colCod + 7.5, y + 4.2, { align: 'center' });
+
+          doc.setFont('helvetica', 'bold');
+          doc.setFontSize(8);
+          doc.setTextColor(15, 23, 42);
+          const dTxt = doc.splitTextToSize(row.descricao, colRef - colDesc - 3)[0] || row.descricao;
+          doc.text(dTxt, colDesc + 2, y + 4.2);
+
+          doc.setFont('helvetica', 'normal');
+          doc.setFontSize(7.2);
+          doc.setTextColor(71, 85, 105);
+          const rTxt = doc.splitTextToSize(row.referencia || '—', colProv - colRef - 2)[0] || '—';
+          doc.text(rTxt, colRef + 13, y + 4.2, { align: 'center' });
+
+          doc.setFont('helvetica', 'bold');
+          doc.setFontSize(8.2);
+          if (row.vencimento && row.vencimento > 0) {
+            doc.setTextColor(15, 23, 42);
+            doc.text(formatarMoeda(row.vencimento), colDescVal - 2, y + 4.2, { align: 'right' });
+          }
+          if (row.desconto && row.desconto > 0) {
+            doc.setTextColor(185, 28, 28);
+            doc.text(formatarMoeda(row.desconto), colEnd - 2, y + 4.2, { align: 'right' });
+          }
+        }
+        y += rowH;
+      }
+
+      // Bordas verticais e externa da tabela
+      const tableH = y - tableStartY;
+      doc.setDrawColor(203, 213, 225);
+      doc.setLineWidth(0.2);
+      [colDesc, colRef, colProv, colDescVal].forEach((vx) => doc.line(vx, tableStartY, vx, y));
+      doc.setDrawColor(30, 41, 59);
+      doc.setLineWidth(0.35);
+      doc.rect(margin, tableStartY, contentW, tableH);
+
+      y += 2;
+
+      // 4. Totais + Valor Líquido
+      const totH = 14;
+      const thirdW = contentW / 3;
+      drawBox(margin, y, thirdW, totH, [248, 250, 252]);
+      drawBox(margin + thirdW, y, thirdW, totH, [248, 250, 252]);
+      drawBox(margin + thirdW * 2, y, thirdW, totH, [15, 23, 42]);
+
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(7);
+      doc.setTextColor(71, 85, 105);
+      doc.text('TOTAL DE VENCIMENTOS', margin + thirdW - 3, y + 4.5, { align: 'right' });
+      doc.setFontSize(10.5);
+      doc.setTextColor(15, 23, 42);
+      doc.text(formatarMoeda(folha.totalProventos), margin + thirdW - 3, y + 10.8, { align: 'right' });
+
+      doc.setFontSize(7);
+      doc.setTextColor(71, 85, 105);
+      doc.text('TOTAL DE DESCONTOS', margin + thirdW * 2 - 3, y + 4.5, { align: 'right' });
+      doc.setFontSize(10.5);
+      doc.setTextColor(185, 28, 28);
+      doc.text(formatarMoeda(folha.totalDescontos), margin + thirdW * 2 - 3, y + 10.8, { align: 'right' });
+
+      doc.setFontSize(7);
+      doc.setTextColor(203, 213, 225);
+      doc.text('VALOR LÍQUIDO A RECEBER', margin + thirdW * 2.5, y + 4.5, { align: 'center' });
+      doc.setFontSize(12.5);
+      doc.setTextColor(255, 255, 255);
+      doc.text(formatarMoeda(folha.salarioLiquido), margin + thirdW * 2.5, y + 11, { align: 'center' });
+
+      y += totH + 3;
+
+      // 5. Bases Legais CLT (somente CLT)
+      if (!isTerceiro) {
+        const baseH = 11;
+        drawBox(margin, y, contentW, baseH, [248, 250, 252]);
+        const bCols = [
+          { label: 'SALÁRIO BASE', val: formatarMoeda(folha.salarioBase) },
+          { label: 'SAL. CONTR. INSS', val: formatarMoeda(folha.baseINSS) },
+          { label: 'BASE FGTS', val: temFGTS ? formatarMoeda(folha.baseFGTS) : '—' },
+          { label: 'FGTS MÊS (8%)', val: temFGTS ? formatarMoeda(folha.fgts) : 'Isento' },
+          { label: 'BASE IRRF', val: formatarMoeda(folha.baseIRRF) },
+          { label: 'FAIXA IRRF', val: aliquotaIrrf > 0 ? `${aliquotaIrrf}%` : 'Isento' },
+        ];
+        const bw = contentW / bCols.length;
+        bCols.forEach((b, idx) => {
+          const cx = margin + bw * idx + bw / 2;
+          if (idx > 0) {
+            doc.setDrawColor(203, 213, 225);
+            doc.setLineWidth(0.2);
+            doc.line(margin + bw * idx, y, margin + bw * idx, y + baseH);
+          }
+          doc.setFont('helvetica', 'bold');
+          doc.setFontSize(6);
+          doc.setTextColor(100, 116, 139);
+          doc.text(b.label, cx, y + 3.8, { align: 'center' });
+          doc.setFontSize(8);
+          doc.setTextColor(15, 23, 42);
+          doc.text(b.val, cx, y + 8.5, { align: 'center' });
+        });
+        y += baseH + 3;
+      }
+
+      // 6. PIX / Dados Bancários
+      if (funcionario?.chavePix || funcionario?.banco || funcionario?.conta) {
+        drawBox(margin, y, contentW, 8, [248, 250, 252]);
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(7.5);
+        doc.setTextColor(51, 65, 85);
+        const pagInfo = [
+          funcionario?.banco ? `Banco: ${funcionario.banco} Ag: ${funcionario.agencia || '—'} Cc: ${funcionario.conta || '—'}` : '',
+          funcionario?.chavePix ? `Chave PIX: ${funcionario.chavePix}` : '',
+          isPago && dataPagamento ? `Liquidado em: ${dataPagamento}` : '',
+        ].filter(Boolean).join('   •   ');
+        doc.text(doc.splitTextToSize(pagInfo, contentW - 6)[0] || pagInfo, margin + 3, y + 5.2);
+        y += 11;
+      }
+
+      // 6.1 Observações (se houver)
+      const obsTexto = sanitizarTextoHolerite((folha as any).cadernoAnotacoes || '');
+      if (obsTexto) {
+        const obsLines = doc.splitTextToSize(obsTexto, contentW - 6).slice(0, 4);
+        const obsH = 6 + obsLines.length * 3.8;
+        drawBox(margin, y, contentW, obsH, [255, 255, 255]);
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(6.5);
+        doc.setTextColor(71, 85, 105);
+        doc.text('OBSERVAÇÕES:', margin + 3, y + 4);
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(7.5);
+        doc.setTextColor(30, 41, 59);
+        doc.text(obsLines, margin + 3, y + 8);
+        y += obsH + 4;
+      }
+
+      // 7. Canhoto de Quitação e Assinatura
+      y = Math.max(y + 4, 232);
+      doc.setDrawColor(148, 163, 184);
+      doc.setLineWidth(0.3);
+      doc.line(margin, y, margin + contentW, y);
+      y += 5;
+
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(7.2);
+      doc.setTextColor(71, 85, 105);
+      const declaracao = doc.splitTextToSize(
+        'DECLARO TER RECEBIDO A IMPORTÂNCIA LÍQUIDA DISCRIMINADA NESTE RECIBO, CORRESPONDENTE À MINHA REMUNERAÇÃO NO MÊS DE REFERÊNCIA INDICADO, DANDO POR ESTE A MAIS PLENA E GERAL QUITAÇÃO.',
+        92
+      );
+      doc.text(declaracao, margin, y + 2);
+
+      // Linhas de Data e Assinatura
+      const sigY = y + 14;
+      doc.setDrawColor(15, 23, 42);
+      doc.setLineWidth(0.4);
+      doc.line(margin + 98, sigY, margin + 128, sigY);
+      doc.line(margin + 134, sigY, margin + contentW, sigY);
+
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(7);
+      doc.setTextColor(71, 85, 105);
+      doc.text('___/___/______', margin + 113, sigY - 1.5, { align: 'center' });
+      doc.text('DATA', margin + 113, sigY + 4, { align: 'center' });
+
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(8);
+      doc.setTextColor(15, 23, 42);
+      doc.text(doc.splitTextToSize(nomeFuncionario, 52)[0] || nomeFuncionario, margin + 160, sigY - 1.5, { align: 'center' });
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(7);
+      doc.setTextColor(71, 85, 105);
+      doc.text(isTerceiro ? 'ASSINATURA DO PRESTADOR' : 'ASSINATURA DO COLABORADOR', margin + 160, sigY + 4, { align: 'center' });
 
       const nomeLimpo = (funcionario?.nome || folha.funcionarioNome || 'colaborador')
         .toLowerCase()
@@ -549,11 +848,11 @@ function HoleriteModalContent({ dados, onClose }: HoleriteModalProps) {
         .replace(/[\u0300-\u036f]/g, '')
         .replace(/[^a-z0-9]/g, '_');
       const mesLimpo = (folha.mesReferencia || 'competencia').replace(/[^a-z0-9]/g, '-');
-      pdf.save(`recibo_pagamento_${nomeLimpo}_${mesLimpo}.pdf`);
+      doc.save(`contracheque_${nomeLimpo}_${mesLimpo}.pdf`);
 
       toast({
-        title: 'Download concluído!',
-        description: 'O holerite em PDF oficial foi baixado com sucesso.',
+        title: 'PDF gerado com sucesso!',
+        description: `Contracheque vetorial A4 de ${nomeFuncionario} baixado.`,
       });
     } catch (err) {
       console.error('Erro ao gerar PDF do holerite:', err);
@@ -563,7 +862,7 @@ function HoleriteModalContent({ dados, onClose }: HoleriteModalProps) {
         toast({
           variant: 'destructive',
           title: 'Erro ao gerar PDF',
-          description: 'Não foi possível gerar o arquivo. Tente usar a opção Imprimir ou Baixar Imagem.',
+          description: 'Não foi possível gerar o PDF. Tente Imprimir ou Baixar Imagem.',
         });
       }
     } finally {
@@ -710,7 +1009,7 @@ function HoleriteModalContent({ dados, onClose }: HoleriteModalProps) {
 
   return (
     <>
-      <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-md p-2 sm:p-4 overflow-hidden animate-in fade-in duration-200 print:static print:p-0 print:m-0 print:bg-white print:overflow-visible print:inset-auto print:block">
+      <div className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/80 backdrop-blur-md p-2 sm:p-4 overflow-hidden animate-in fade-in duration-200 print:static print:p-0 print:m-0 print:bg-white print:overflow-visible print:inset-auto print:block">
         <div className="bg-card/95 backdrop-blur-2xl rounded-2xl shadow-2xl max-w-5xl w-full max-h-[96vh] flex flex-col text-foreground border border-white/20 dark:border-white/10 overflow-hidden print:static print:max-h-none print:max-w-none print:w-full print:border-none print:shadow-none print:overflow-visible print:bg-white print:text-black print:rounded-none">
           {/* BARRA SUPERIOR DE AÇÕES E CONTROLES */}
           <div className="flex flex-wrap justify-between items-center px-5 py-3.5 border-b border-border/60 gap-3 no-print bg-muted/40 shrink-0">
@@ -809,6 +1108,19 @@ function HoleriteModalContent({ dados, onClose }: HoleriteModalProps) {
                 </Button>
               )}
 
+              {onEditarVariaveis && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={onEditarVariaveis}
+                  className="h-8 text-xs font-bold border-amber-500/40 text-amber-700 dark:text-amber-400 hover:bg-amber-500/10"
+                  title="Editar comissões, proventos ou descontos deste contracheque"
+                >
+                  <Pencil className="w-3.5 h-3.5 mr-1.5" /> Editar Valores
+                </Button>
+              )}
+
               {/* BOTÃO PARA EDITAR CNPJ, NOME DA LOJA E ENDEREÇO */}
               <Button
                 type="button"
@@ -868,7 +1180,7 @@ function HoleriteModalContent({ dados, onClose }: HoleriteModalProps) {
                 type="button"
                 size="sm"
                 onClick={handlePrint}
-                className="h-8 text-xs font-bold bg-slate-900 hover:bg-slate-800 text-white dark:bg-white dark:text-slate-900 shadow-sm"
+                className="h-8 text-xs font-bold bg-primary hover:bg-primary/90 text-primary-foreground shadow-sm"
                 title="Imprimir ou salvar diretamente pela impressora"
               >
                 <Printer className="w-3.5 h-3.5 mr-1.5" /> Imprimir
@@ -888,11 +1200,11 @@ function HoleriteModalContent({ dados, onClose }: HoleriteModalProps) {
 
           {/* CONTAINER DO DOCUMENTO COM DIMENSIONAMENTO OFICIAL A4 PADRÃO CONTÁBIL */}
           <div className="flex-1 overflow-y-auto overflow-x-auto p-4 sm:p-6 bg-slate-200/70 dark:bg-slate-950/70 print:p-0 print:m-0 print:overflow-visible print:bg-white print:block">
-            <div className="min-w-fit mx-auto flex justify-center pb-6">
+            <div className="min-w-fit mx-auto flex justify-start lg:justify-center pb-6">
               <div
                 ref={holeriteRef}
                 id="holerite-folha-print"
-                className="w-[820px] min-w-[820px] max-w-[820px] bg-white text-slate-900 border-2 border-slate-900 p-6 sm:p-7 font-sans text-xs shadow-2xl print-area rounded-none print:w-full print:min-w-0 print:max-w-none print:m-0 print:border-2 print:border-slate-900 print:p-6 print:shadow-none space-y-3.5 box-border select-text"
+                className="w-[820px] min-w-[820px] max-w-[820px] bg-white text-slate-900 border border-slate-300 border-t-[6px] border-t-slate-900 p-7 sm:p-8 font-sans text-xs shadow-2xl print-area rounded-sm print:w-full print:min-w-0 print:max-w-none print:m-0 print:border print:border-slate-900 print:border-t-[6px] print:p-6 print:shadow-none space-y-4 box-border select-text"
                 style={{ boxSizing: 'border-box' }}
               >
                 {/* 1. CABEÇALHO DO EMPREGADOR / CONCESSIONÁRIA */}
@@ -1082,21 +1394,21 @@ function HoleriteModalContent({ dados, onClose }: HoleriteModalProps) {
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-200">
-                      {linhasTabela.map((row) => (
-                        <tr key={row.id} className="hover:bg-slate-50/50">
-                          <td className="py-2 px-2 text-center text-slate-500 font-mono text-[10px] border-r border-slate-200 align-top leading-normal">
+                      {linhasTabela.map((row, idx) => (
+                        <tr key={row.id} className={idx % 2 === 1 ? 'bg-slate-50/70' : 'bg-white'}>
+                          <td className="py-2.5 px-2 text-center text-slate-400 font-mono text-[10px] border-r border-slate-200 align-top leading-normal">
                             {row.codigo}
                           </td>
-                          <td className="py-2 px-3 font-semibold text-slate-900 border-r border-slate-200 break-words align-top leading-snug">
+                          <td className="py-2.5 px-3 font-semibold text-slate-900 border-r border-slate-200 break-words align-top leading-snug">
                             {row.descricao}
                           </td>
-                          <td className="py-2 px-2 text-center text-slate-600 font-mono text-[10px] border-r border-slate-200 align-top leading-normal">
+                          <td className="py-2.5 px-2 text-center text-slate-500 font-mono text-[10px] border-r border-slate-200 align-top leading-normal">
                             {row.referencia || '—'}
                           </td>
-                          <td className="py-2 px-3 text-right font-mono font-bold text-slate-900 border-r border-slate-200 tabular-nums align-top leading-normal">
+                          <td className="py-2.5 px-3 text-right font-mono font-bold text-emerald-800 border-r border-slate-200 tabular-nums align-top leading-normal">
                             {row.vencimento ? formatarMoeda(row.vencimento) : '—'}
                           </td>
-                          <td className="py-2 px-3 text-right font-mono font-bold text-slate-900 tabular-nums align-top leading-normal">
+                          <td className="py-2.5 px-3 text-right font-mono font-bold text-rose-700 tabular-nums align-top leading-normal">
                             {row.desconto ? formatarMoeda(row.desconto) : '—'}
                           </td>
                         </tr>
@@ -1116,28 +1428,28 @@ function HoleriteModalContent({ dados, onClose }: HoleriteModalProps) {
                 </div>
 
                 {/* 4. QUADRO DE TOTAIS E VALOR LÍQUIDO */}
-                <div className="grid grid-cols-12 border-2 border-slate-900 bg-slate-50">
-                  <div className="col-span-4 p-2.5 border-r border-slate-300 text-right">
-                    <span className="text-[10px] text-slate-600 block uppercase font-black tracking-wider leading-none">
+                <div className="grid grid-cols-12 border border-slate-900 bg-slate-50 rounded-xs overflow-hidden">
+                  <div className="col-span-4 p-3 border-r border-slate-300 text-right bg-emerald-50/40">
+                    <span className="text-[9.5px] text-emerald-800 block uppercase font-black tracking-wider leading-none">
                       Total de Vencimentos
                     </span>
-                    <span className="text-base font-black text-slate-900 font-mono tabular-nums block mt-1">
+                    <span className="text-base font-black text-emerald-900 font-mono tabular-nums block mt-1.5">
                       {formatarMoeda(folha.totalProventos)}
                     </span>
                   </div>
-                  <div className="col-span-4 p-2.5 border-r border-slate-300 text-right">
-                    <span className="text-[10px] text-slate-600 block uppercase font-black tracking-wider leading-none">
+                  <div className="col-span-4 p-3 border-r border-slate-300 text-right bg-rose-50/40">
+                    <span className="text-[9.5px] text-rose-800 block uppercase font-black tracking-wider leading-none">
                       Total de Descontos
                     </span>
-                    <span className="text-base font-black text-slate-900 font-mono tabular-nums block mt-1">
+                    <span className="text-base font-black text-rose-800 font-mono tabular-nums block mt-1.5">
                       {formatarMoeda(folha.totalDescontos)}
                     </span>
                   </div>
-                  <div className="col-span-4 bg-slate-900 text-white p-2.5 text-center flex flex-col justify-center">
+                  <div className="col-span-4 bg-slate-900 text-white p-3 text-center flex flex-col justify-center">
                     <span className="text-[9px] font-black text-slate-300 block uppercase tracking-widest leading-none">
                       Valor Líquido a Receber
                     </span>
-                    <span className="text-xl font-black font-mono tracking-tight tabular-nums text-white block mt-1">
+                    <span className="text-xl font-black font-mono tracking-tight tabular-nums text-white block mt-1.5">
                       {formatarMoeda(folha.salarioLiquido)}
                     </span>
                   </div>
@@ -1507,14 +1819,15 @@ function HoleriteModalContent({ dados, onClose }: HoleriteModalProps) {
 }
 
 export default function HoleriteModal(props: HoleriteModalProps) {
-  if (!props.dados) return null;
-  return (
+  if (!props.dados || typeof document === 'undefined') return null;
+  return createPortal(
     <ErrorBoundary
       fallbackTitle="Erro ao abrir holerite"
       fallbackDescription="Houve uma inconsistência nos dados do colaborador ou da folha deste mês. Tente novamente ou reabra o holerite."
       onReset={props.onClose}
     >
       <HoleriteModalContent {...props} />
-    </ErrorBoundary>
+    </ErrorBoundary>,
+    document.body
   );
 }

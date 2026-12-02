@@ -2,7 +2,7 @@ import { supabase } from '@/integrations/supabase/client';
 import { normalizePickup } from '@/lib/pickupAuthorization';
 import { getStoreFromDatabase } from '@/lib/storeResolution';
 import { generateContractFromTemplate, loadTemplateAssets } from '@/lib/templatePdf';
-import { downloadContractPDF, CLASSIC_SALE_TEMPLATE, CLASSIC_REPASSE_TEMPLATE } from '@/lib/contractPdf';
+import { downloadContractPDF, CLASSIC_SALE_TEMPLATE, CLASSIC_REPASSE_TEMPLATE, isElectricVehicleModel } from '@/lib/contractPdf';
 import { resolveContractFinancialData } from '@/lib/contractDataResolver';
 
 const isUuid = (val: any): boolean =>
@@ -178,12 +178,25 @@ export async function downloadOriginalContract(sale: any): Promise<void> {
 
   const fin = resolveContractFinancialData(sale);
 
+  const isMultimarcasStore =
+    (resolvedStore.storeId || '').toLowerCase() === '6b3afc94-86b2-41b0-9427-6f58ae8dbf21' ||
+    (resolvedStore.storeId || '').toLowerCase() === 'store-multimarcas' ||
+    (resolvedStore.storeName || '').toLowerCase().includes('multimarcas');
+
+  const isElectricSale = isElectricVehicleModel(vehicleBrand, vehicleModel);
+
   const fallbackDownload = () => {
     downloadContractPDF({
       contractNumber: sale.contract_number,
       pickup: normalizePickup(ext?.pickup),
-      contractType: (sale as any).contract_type === 'repasse' ? 'repasse' : 'venda',
+      contractType:
+        (sale as any).contract_type === 'repasse'
+          ? 'repasse'
+          : isElectricSale
+            ? 'eletrica'
+            : 'venda',
       createdAt: sale.created_at || new Date().toISOString(),
+      storeId: resolvedStore.storeId,
       storeName: resolvedStore.storeName,
       storeCnpj: resolvedStore.cnpj,
       storeAddress: resolvedStore.address,
@@ -215,8 +228,8 @@ export async function downloadOriginalContract(sale: any): Promise<void> {
     });
   };
 
-  // REGRA MASTER: Para motos Shineray, utiliza impreterivelmente o modelo original exato limpo
-  if (isShineray || !templateData) {
+  // REGRA MASTER: Elétricas e L1MA Motors Multimarcas usam seus contratos dedicados com logo própria; Shineray usa modelo original limpo
+  if (isElectricSale || isMultimarcasStore || isShineray || !templateData) {
     fallbackDownload();
     return;
   }

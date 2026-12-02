@@ -1,4 +1,5 @@
 import { ReactNode, useState, useEffect } from 'react';
+import { useLocation } from 'react-router-dom';
 import { Sun, Moon, Building2, ShieldAlert } from 'lucide-react';
 import { Sidebar } from './Sidebar';
 import { Button } from '@/components/ui/button';
@@ -18,6 +19,7 @@ interface MainLayoutProps {
 }
 
 export function MainLayout({ children }: MainLayoutProps) {
+  const location = useLocation();
   const [searchOpen, setSearchOpen] = useState(false);
   const [approvalModalOpen, setApprovalModalOpen] = useState(false);
   const isMobile = useIsMobile();
@@ -26,6 +28,23 @@ export function MainLayout({ children }: MainLayoutProps) {
   const { profile, roles, userStore, isAdmin, isManager } = useAuth();
   const { pendingCount } = useApprovalRequests();
   const hasManagementAccess = isAdmin || isManager;
+
+  // Ao trocar de tela pelo menu, sempre inicia a nova página no topo (sem manter rolagem da página anterior)
+  useEffect(() => {
+    window.scrollTo({ top: 0, left: 0, behavior: 'instant' as ScrollBehavior });
+  }, [location.pathname]);
+
+  // Impede que a rodinha do mouse altere valores sem querer em campos <input type="number"> focados
+  useEffect(() => {
+    const handleNumberWheel = () => {
+      const active = document.activeElement as HTMLInputElement | null;
+      if (active && active.tagName === 'INPUT' && active.type === 'number') {
+        active.blur();
+      }
+    };
+    window.addEventListener('wheel', handleNumberWheel, { passive: true });
+    return () => window.removeEventListener('wheel', handleNumberWheel);
+  }, []);
 
   // Keyboard shortcut for search
   useEffect(() => {
@@ -65,7 +84,7 @@ export function MainLayout({ children }: MainLayoutProps) {
 
   return (
     <div
-      className={`min-h-screen bg-background flex flex-col antialiased w-full transition-[padding] duration-200 ${
+      className={`min-h-screen bg-background flex flex-col antialiased w-full overflow-x-clip transition-[padding] duration-200 ${
         isMobile ? 'pl-0' : collapsed ? 'pl-16' : 'pl-56'
       }`}
     >
@@ -156,7 +175,7 @@ export function MainLayout({ children }: MainLayoutProps) {
         </div>
       </header>
       
-      <main className="mt-14 flex-1 p-3 sm:p-5 lg:p-6 pb-20 md:pb-6 min-w-0 w-full">
+      <main className="mt-14 flex-1 p-3 sm:p-5 lg:p-6 pb-20 md:pb-6 min-w-0 w-full overflow-x-clip">
         <div className="w-full max-w-[1600px] mx-auto min-w-0 animate-fade-in">
           {children}
         </div>

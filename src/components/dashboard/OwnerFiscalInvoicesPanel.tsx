@@ -206,13 +206,48 @@ export function computeInvoiceLifecycle(
   };
 }
 
-export const WEEKS_CONFIG = [
-  { key: 'sem_1', label: 'Semana 1', range: '01 a 07 Nov', days: [1, 7] },
-  { key: 'sem_2', label: 'Semana 2', range: '08 a 14 Nov', days: [8, 14] },
-  { key: 'sem_3', label: 'Semana 3', range: '15 a 21 Nov', days: [15, 21] },
-  { key: 'sem_4', label: 'Semana 4', range: '22 a 28 Nov', days: [22, 28], isCurrent: true },
-  { key: 'sem_5', label: 'Semana 5', range: '29 a 30 Nov', days: [29, 31] },
+const MONTH_NAMES_FULL = [
+  'Janeiro', 'Fevereiro', 'Março', 'Abril', 'Maio', 'Junho',
+  'Julho', 'Agosto', 'Setembro', 'Outubro', 'Novembro', 'Dezembro',
 ];
+const MONTH_NAMES_SHORT = [
+  'Jan', 'Fev', 'Mar', 'Abr', 'Mai', 'Jun',
+  'Jul', 'Ago', 'Set', 'Out', 'Nov', 'Dez',
+];
+
+function formatMonthLabel(ym: string): string {
+  if (ym === 'all') return 'Todos os Meses';
+  const [y, m] = ym.split('-');
+  const idx = Number(m) - 1;
+  if (idx >= 0 && idx < 12) return `${MONTH_NAMES_FULL[idx]} / ${y}`;
+  return ym;
+}
+
+function buildWeeksForMonth(ym: string) {
+  if (ym === 'all') {
+    return [
+      { key: 'sem_1', label: 'Semana 1', range: 'Dias 01 a 07', days: [1, 7] },
+      { key: 'sem_2', label: 'Semana 2', range: 'Dias 08 a 14', days: [8, 14] },
+      { key: 'sem_3', label: 'Semana 3', range: 'Dias 15 a 21', days: [15, 21] },
+      { key: 'sem_4', label: 'Semana 4', range: 'Dias 22 a 28', days: [22, 28] },
+      { key: 'sem_5', label: 'Semana 5', range: 'Dias 29 a 31', days: [29, 31] },
+    ];
+  }
+  const [yStr, mStr] = ym.split('-');
+  const year = Number(yStr) || new Date().getFullYear();
+  const monthIdx = (Number(mStr) || 1) - 1;
+  const shortM = MONTH_NAMES_SHORT[monthIdx] || mStr;
+  const lastDay = new Date(year, monthIdx + 1, 0).getDate();
+  return [
+    { key: 'sem_1', label: 'Semana 1', range: `01 a 07 ${shortM}`, days: [1, 7] },
+    { key: 'sem_2', label: 'Semana 2', range: `08 a 14 ${shortM}`, days: [8, 14] },
+    { key: 'sem_3', label: 'Semana 3', range: `15 a 21 ${shortM}`, days: [15, 21] },
+    { key: 'sem_4', label: 'Semana 4', range: `22 a 28 ${shortM}`, days: [22, 28] },
+    { key: 'sem_5', label: 'Semana 5', range: `29 a ${lastDay} ${shortM}`, days: [29, 31] },
+  ];
+}
+
+export const WEEKS_CONFIG = buildWeeksForMonth(getLocalTodayDateString().slice(0, 7));
 
 const HISTORY_PREFIX = '[Hist] ';
 
@@ -305,7 +340,8 @@ export function OwnerFiscalInvoicesPanel() {
   const deleteInvoiceMutation = useDeleteInvoice();
   const dealershipScope = useDealershipScope();
 
-  // Foco semanal: inicia automaticamente na semana da data atual
+  // Foco mensal e semanal: inicia no mês atual e semana atual, permitindo navegar para meses anteriores
+  const [monthFilter, setMonthFilter] = useState<string>(() => getLocalTodayDateString().slice(0, 7));
   const [weekFilter, setWeekFilter] = useState<string>(() => getWeekKeyForDate(getLocalTodayDateString()));
   const [storeFilter, setStoreFilter] = useState<string>('all');
   const [typeFilter, setTypeFilter] = useState<string>('all');
@@ -1179,7 +1215,29 @@ export function OwnerFiscalInvoicesPanel() {
     );
   }, [invoices, stores]);
 
-  // Mapa com o Resumo Consolidado de cada Semana do Mês para os Botões do Topo
+  // Lista de meses disponíveis (inclui mês atual, meses anteriores recentes e todos os meses encontrados nas NFs)
+  const availableMonths = useMemo(() => {
+    const set = new Set<string>();
+    const todayYm = getLocalTodayDateString().slice(0, 7);
+    set.add(todayYm);
+    // Garante acesso rápido aos últimos 4 meses anteriores mesmo se ainda não houver NFs carregadas
+    const now = new Date();
+    for (let i = 1; i <= 4; i++) {
+      const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+      set.add(`${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`);
+    }
+    allFiscalRecords.forEach((r) => {
+      const dStr = r.event_date || r.issue_date;
+      if (dStr && /^\d{4}-\d{2}/.test(dStr)) {
+        set.add(dStr.slice(0, 7));
+      }
+    });
+    return Array.from(set).sort().reverse();
+  }, [allFiscalRecords]);
+
+  const weeksConfig = useMemo(() => buildWeeksForMonth(monthFilter), [monthFilter]);
+
+  // Mapa com o Resumo Consolidado de cada Semana do Mês selecionado para os Botões do Topo
   const weeklyMetricsMap = useMemo(() => {
     const map: Record<string, { entradas: number; emissoes: number; canceladas: number; entradasVal: number; emissoesVal: number; canceladasVal: number; estornoVal: number }> = {
       sem_1: { entradas: 0, emissoes: 0, canceladas: 0, entradasVal: 0, emissoesVal: 0, canceladasVal: 0, estornoVal: 0 },
@@ -1192,9 +1250,9 @@ export function OwnerFiscalInvoicesPanel() {
     allFiscalRecords.forEach((r) => {
       const dStr = r.event_date || r.issue_date;
       if (!dStr) return;
-      const d = new Date(dStr);
-      if (isNaN(d.getTime())) return;
-      const day = d.getDate();
+      if (monthFilter !== 'all' && dStr.slice(0, 7) !== monthFilter) return;
+      const day = parseInt(dStr.slice(8, 10), 10);
+      if (!Number.isFinite(day)) return;
       const weekKey = day <= 7 ? 'sem_1' : day <= 14 ? 'sem_2' : day <= 21 ? 'sem_3' : day <= 28 ? 'sem_4' : 'sem_5';
 
       if (map[weekKey]) {
@@ -1213,7 +1271,7 @@ export function OwnerFiscalInvoicesPanel() {
     });
 
     return map;
-  }, [allFiscalRecords]);
+  }, [allFiscalRecords, monthFilter]);
 
   // Contadores e Totais Financeiros por Concessionária (Grupo L1MA Motors)
   const { dealershipCounts, dealershipFinancials } = useMemo(() => {
@@ -1270,12 +1328,12 @@ export function OwnerFiscalInvoicesPanel() {
         }
       }
 
-      // 3. Filtro de Semana (O Coração da Regra)
+      // 3. Filtro de Mês e Semana
       const dStr = rec.event_date || rec.issue_date;
       if (!dStr) return true;
-      const recDate = new Date(dStr);
-      if (isNaN(recDate.getTime())) return true;
-      const dayOfMonth = recDate.getDate();
+      if (monthFilter !== 'all' && dStr.slice(0, 7) !== monthFilter) return false;
+      const dayOfMonth = parseInt(dStr.slice(8, 10), 10);
+      if (!Number.isFinite(dayOfMonth)) return true;
 
       if (weekFilter === 'sem_1' && !(dayOfMonth >= 1 && dayOfMonth <= 7)) return false;
       if (weekFilter === 'sem_2' && !(dayOfMonth >= 8 && dayOfMonth <= 14)) return false;
@@ -1296,16 +1354,20 @@ export function OwnerFiscalInvoicesPanel() {
 
       return true;
     });
-  }, [allFiscalRecords, dealershipScope.activeScope, storeFilter, weekFilter, typeFilter, searchTerm]);
+  }, [allFiscalRecords, dealershipScope.activeScope, storeFilter, monthFilter, weekFilter, typeFilter, searchTerm]);
 
-  // Contadores para os Botões de Grupo de Formatos
+  // Contadores para os Botões de Grupo de Formatos (respeitando a competência selecionada)
   const lifecycleCounts = useMemo(() => {
     let reissued = 0;
     let active = 0;
     let cancelledOnly = 0;
     let entradas = 0;
+    let total = 0;
 
     allFiscalRecords.forEach((r) => {
+      const dStr = r.event_date || r.issue_date;
+      if (monthFilter !== 'all' && dStr && dStr.slice(0, 7) !== monthFilter) return;
+      total++;
       if (r.fiscal_type === 'entrada') {
         entradas++;
       } else if (r.reissued_as_invoice_number || r.reissue_of_invoice_number) {
@@ -1318,13 +1380,13 @@ export function OwnerFiscalInvoicesPanel() {
     });
 
     return {
-      total: allFiscalRecords.length,
+      total,
       reissued,
       active,
       cancelledOnly,
       entradas,
     };
-  }, [allFiscalRecords]);
+  }, [allFiscalRecords, monthFilter]);
 
   // Métricas do Dono calculadas sobre a SEMANA selecionada
   const metrics = useMemo(() => {
@@ -1942,8 +2004,8 @@ export function OwnerFiscalInvoicesPanel() {
 
   const currentWeekLabel =
     weekFilter === 'all'
-      ? 'Mês Completo (Novembro / 2026)'
-      : WEEKS_CONFIG.find((w) => w.key === weekFilter)?.label + ' (' + WEEKS_CONFIG.find((w) => w.key === weekFilter)?.range + ')';
+      ? `Mês Completo (${formatMonthLabel(monthFilter)})`
+      : `${weeksConfig.find((w) => w.key === weekFilter)?.label || ''} (${weeksConfig.find((w) => w.key === weekFilter)?.range || ''})`;
 
   return (
     <div className="space-y-6">
@@ -1993,14 +2055,35 @@ export function OwnerFiscalInvoicesPanel() {
 
 
 
-      {/* 3. REGUA DE NAVEGAÇÃO SEMANAL (O Centro da Interface) */}
+      {/* 3. REGUA DE NAVEGAÇÃO MENSAL E SEMANAL (O Centro da Interface) */}
       <div className="p-4 rounded-2xl bg-card border shadow-xs space-y-3">
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2.5">
             <Calendar className="w-4 h-4 text-primary" />
             <span className="text-xs font-bold uppercase tracking-wider text-muted-foreground">
-              Selecione a Semana de Competência
+              Competência &amp; Semana
             </span>
+            <Select
+              value={monthFilter}
+              onValueChange={(val) => {
+                setMonthFilter(val);
+                // Ao trocar para um mês anterior, mostra o mês completo por padrão para ver todas as NFs logo de cara
+                const currentYm = getLocalTodayDateString().slice(0, 7);
+                setWeekFilter(val === currentYm ? getWeekKeyForDate(getLocalTodayDateString()) : 'all');
+              }}
+            >
+              <SelectTrigger className="h-8 w-44 text-xs font-semibold rounded-lg bg-background">
+                <SelectValue placeholder="Selecione o mês" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">Todos os Meses</SelectItem>
+                {availableMonths.map((ym) => (
+                  <SelectItem key={ym} value={ym}>
+                    {formatMonthLabel(ym)}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
           </div>
           <span className="text-[11px] font-semibold text-primary bg-primary/10 px-2.5 py-0.5 rounded-full">
             Visualizando: <strong>{currentWeekLabel}</strong>
@@ -2009,7 +2092,7 @@ export function OwnerFiscalInvoicesPanel() {
 
         {/* Grade de Semanas com Resumo Em Cada Botão */}
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
-          {WEEKS_CONFIG.map((w) => {
+          {weeksConfig.map((w) => {
             const isSelected = weekFilter === w.key;
             const wM = weeklyMetricsMap[w.key] || { entradas: 0, emissoes: 0, canceladas: 0 };
             return (
@@ -2076,7 +2159,16 @@ export function OwnerFiscalInvoicesPanel() {
               </span>
             </div>
             <p className={`text-[11px] font-mono mt-0.5 ${weekFilter === 'all' ? 'text-primary-foreground/80' : 'text-muted-foreground'}`}>
-              01 a 30 Nov
+              {monthFilter === 'all'
+                ? 'Todos os Meses'
+                : (() => {
+                    const [yStr, mStr] = monthFilter.split('-');
+                    const yr = Number(yStr) || new Date().getFullYear();
+                    const mIdx = (Number(mStr) || 1) - 1;
+                    const lastDay = new Date(yr, mIdx + 1, 0).getDate();
+                    const shortM = MONTH_NAMES_SHORT[mIdx] || mStr;
+                    return `01 a ${lastDay} ${shortM}`;
+                  })()}
             </p>
             <div className="flex items-center gap-1 mt-2 text-[10px] font-semibold">
               <span className={`px-1 py-0.2 rounded ${weekFilter === 'all' ? 'bg-primary-foreground/20' : 'bg-primary/10 text-primary'}`}>

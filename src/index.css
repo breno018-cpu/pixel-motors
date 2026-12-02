@@ -692,3 +692,21 @@
 }
 
 
+
+/* Isolamento global de rolagem (evita scroll chaining da barra lateral, modais, dropdowns e tabelas para a página principal) */
+html,
+body {
+  overscroll-behavior-y: none;
+  overflow-x: clip;
+}
+
+aside,
+nav,
+[role="dialog"],
+[role="listbox"],
+[data-radix-popper-content-wrapper],
+[data-radix-scroll-area-viewport],
+.overflow-y-auto,
+.overflow-auto {
+  overscroll-behavior: contain;
+}

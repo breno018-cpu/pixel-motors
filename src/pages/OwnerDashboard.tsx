@@ -222,6 +222,15 @@ function OwnerDashboardContent() {
     });
   }, [sales, activeScopeKey, searchQuery, periodPreset, startDate, endDate]);
 
+  // Vendas filtradas apenas pela unidade do Cockpit (preserva todos os meses para o auditor de comprovantes)
+  const scopedSalesForReceipts = useMemo(() => {
+    if (activeScopeKey === 'all') return sales;
+    return sales.filter((item) => {
+      const k = resolveStoreToKey(item.loja_slug || item.store_id || item.loja_cidade || item.loja_nome);
+      return k === activeScopeKey;
+    });
+  }, [sales, activeScopeKey]);
+
   // Controle Executivo do que Ainda Não Entrou em Caixa
   const pendingCash = usePendingCashControl(filteredSales, activeScopeKey, searchQuery);
 
@@ -727,8 +736,12 @@ function OwnerDashboardContent() {
                 <SelectValue placeholder="Período" />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="this_month">Mês Atual (Novembro)</SelectItem>
-                <SelectItem value="last_month">Mês Anterior (Outubro)</SelectItem>
+                <SelectItem value="this_month">
+                  Mês Atual ({(() => { const n = new Date().toLocaleDateString('pt-BR', { month: 'long' }); return n.charAt(0).toUpperCase() + n.slice(1); })()})
+                </SelectItem>
+                <SelectItem value="last_month">
+                  Mês Anterior ({(() => { const d = new Date(); d.setDate(1); d.setMonth(d.getMonth() - 1); const n = d.toLocaleDateString('pt-BR', { month: 'long' }); return n.charAt(0).toUpperCase() + n.slice(1); })()})
+                </SelectItem>
                 <SelectItem value="7days">Últimos 7 dias</SelectItem>
                 <SelectItem value="today">Hoje</SelectItem>
                 <SelectItem value="all">Todos os Períodos</SelectItem>
@@ -787,10 +800,10 @@ function OwnerDashboardContent() {
         </div>
       </div>
 
-      {/* 3. NAVEGAÇÃO DE ABAS EXECUTIVAS (7 ABAS OPERACIONAIS LIMPAS) */}
+      {/* 3. NAVEGAÇÃO DE ABAS EXECUTIVAS (8 ABAS OPERACIONAIS SEM CORTAR TEXTO) */}
       <Tabs value={activeTab} onValueChange={(v: any) => setActiveTab(v)} className="space-y-5">
-        <div className="w-full overflow-x-auto pb-0.5 no-scrollbar">
-          <TabsList className="bg-muted/50 p-1 rounded-2xl border border-border/70 w-full grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-1 h-auto">
+        <div className="w-full">
+          <TabsList className="bg-muted/50 p-1 rounded-2xl border border-border/70 w-full flex flex-wrap items-center justify-start gap-1 h-auto">
             <TabsTrigger
               value="caixa"
               className="rounded-xl text-xs font-semibold gap-1.5 py-2.5 px-3 data-[state=active]:bg-background data-[state=active]:text-foreground data-[state=active]:shadow-sm border border-transparent data-[state=active]:border-border/80 transition-all"
@@ -810,6 +823,14 @@ function OwnerDashboardContent() {
                   {pendingCash.summary.pendingCount}
                 </Badge>
               )}
+            </TabsTrigger>
+
+            <TabsTrigger
+              value="comprovantes"
+              className="rounded-xl text-xs font-semibold gap-1.5 py-2.5 px-3 data-[state=active]:bg-background data-[state=active]:text-emerald-700 dark:data-[state=active]:text-emerald-400 data-[state=active]:shadow-sm border border-transparent data-[state=active]:border-emerald-500/35 transition-all"
+            >
+              <Paperclip className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+              <span className="truncate">Comprovantes</span>
             </TabsTrigger>
 
             <TabsTrigger
@@ -1611,24 +1632,10 @@ function OwnerDashboardContent() {
         </TabsContent>
 
         {/* =================================================================== */}
-        {/* ABA 6: COMPROVANTES DE VENDA — EM PRODUÇÃO                          */}
+        {/* ABA 6: AUDITORIA DE COMPROVANTES DE VENDA (NUVEM + OCR)             */}
         {/* =================================================================== */}
-        <TabsContent value="comprovantes" className="space-y-6 mt-0">
-          <div className="rounded-2xl border border-dashed border-amber-400/50 bg-amber-50/40 dark:bg-amber-950/20 p-10 flex flex-col items-center justify-center gap-4 text-center min-h-[320px]">
-            <div className="w-16 h-16 rounded-2xl bg-amber-500/10 border border-amber-400/30 flex items-center justify-center text-amber-500">
-              <FileText className="w-8 h-8" />
-            </div>
-            <div className="space-y-1.5 max-w-md">
-              <h3 className="text-base font-black text-foreground tracking-tight">Módulo em Desenvolvimento</h3>
-              <p className="text-xs text-muted-foreground leading-relaxed">
-                A auditoria de <strong className="text-foreground">Comprovantes de Venda</strong> está sendo desenvolvida. Em breve será possível visualizar, validar e exportar comprovantes de cada operação diretamente por aqui.
-              </p>
-            </div>
-            <div className="flex items-center gap-2 px-3 py-1.5 rounded-full bg-amber-500/10 border border-amber-400/30">
-              <div className="w-2 h-2 rounded-full bg-amber-500 animate-pulse" />
-              <span className="text-[11px] font-semibold text-amber-600 dark:text-amber-400">Em Produção • Em Breve</span>
-            </div>
-          </div>
+        <TabsContent value="comprovantes" className="space-y-5 mt-0">
+          <ExecutiveSalesReceiptsAuditor sales={scopedSalesForReceipts} />
         </TabsContent>
 
         {/* =================================================================== */}

@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { createPortal } from 'react-dom';
 import { 
   Search, FileText, Plus, Calendar, Eye, Download, 
   Edit, Copy, ToggleLeft, ToggleRight, MoreHorizontal,
@@ -32,6 +33,9 @@ import {
   TabsTrigger,
 } from '@/components/ui/tabs';
 import { cn } from '@/lib/utils';
+import { generateContractPDF } from '@/lib/contractPdf';
+import { STORE_MONTESCLAROS_MULTIMARCAS_UUID } from '@/lib/storeResolution';
+import { PdfLivePreviewFrame } from '@/components/documents/PdfLivePreviewFrame';
 import { TemplateEditorDialog } from '@/components/contracts/TemplateEditorDialog';
 import { ContractPreviewDialog } from '@/components/contracts/ContractPreviewDialog';
 import { 
@@ -104,6 +108,8 @@ export default function Contracts() {
   const [editorOpen, setEditorOpen] = useState(false);
   const [selectedTemplate, setSelectedTemplate] = useState<ContractTemplate | null>(null);
   const [previewUrl, setPreviewUrl] = useState('');
+  const [previewBlob, setPreviewBlob] = useState<Blob | null>(null);
+  const [previewFilename, setPreviewFilename] = useState('modelo_teste.pdf');
   const [previewOpen, setPreviewOpen] = useState(false);
   const [filterType, setFilterType] = useState<string>('all');
   const [filterStatus, setFilterStatus] = useState<string>('all');
@@ -182,6 +188,44 @@ export default function Contracts() {
     void handlePreview(template);
   };
 
+  const handleQuickPreviewBuiltIn = (kind: 'multimarcas' | 'eletrica') => {
+    const isElectric = kind === 'eletrica';
+    const doc = generateContractPDF({
+      contractNumber: isElectric ? 'ELE-001' : 'MLT-001',
+      contractType: isElectric ? 'eletrica' : 'seminovo',
+      createdAt: new Date().toISOString(),
+      storeId: STORE_MONTESCLAROS_MULTIMARCAS_UUID,
+      storeName: 'L1MA MOTORS MULTIMARCAS',
+      storeCnpj: '18.456.789/0002-82',
+      storeAddress: 'AV. JOÃO XXIII Nº 990 B. EDGAR PEREIRA',
+      storeCity: 'MONTES CLAROS/MG',
+      storePhone: '(38) 99938-1522',
+      storeEmail: 'multimarcas@pixelmotors.com.br',
+      buyerName: 'JOÃO DA SILVA OLIVEIRA',
+      buyerCpf: '123.456.789-00',
+      buyerPhone: '(38) 99999-0000',
+      buyerEmail: 'cliente@exemplo.com',
+      buyerAddress: 'Rua das Flores, 120 - Centro, Montes Claros/MG',
+      vehicleBrand: isElectric ? 'SHINERAY ELÉTRICA' : 'HONDA',
+      vehicleModel: isElectric ? 'SCOOTER ELÉTRICA PT4 2000W' : 'CG 160 TITAN',
+      vehicleYear: 2025,
+      vehicleColor: isElectric ? 'Preta' : 'Vermelha',
+      vehicleChassis: isElectric ? 'EL202599H0001234' : '9C2KC2200SR000123',
+      vehiclePlate: isElectric ? 'Autopropelido' : 'RTM-4B21',
+      vehicleRenavam: isElectric ? '—' : '01234567890',
+      salePrice: isElectric ? 8900 : 18500,
+      downPayment: isElectric ? 2900 : 5000,
+      paymentMethod: isElectric ? 'PIX + Cartão' : 'Financiamento',
+      installments: isElectric ? 10 : 36,
+      installmentValue: isElectric ? 600 : 485,
+    });
+    const blob = doc.output('blob');
+    setPreviewBlob(blob);
+    setPreviewUrl(URL.createObjectURL(blob));
+    setPreviewFilename(isElectric ? 'contrato_eletricas_previa.pdf' : 'contrato_multimarcas_previa.pdf');
+    setPreviewOpen(true);
+  };
+
   const activeCount = templates?.filter(t => t.is_active).length || 0;
   const totalCount = templates?.length || 0;
 
@@ -192,10 +236,30 @@ export default function Contracts() {
         title="Modelos de Contratos"
         description="Modelos de contratos de venda, termos de retirada e recibos para as lojas de Montes Claros e Divinópolis."
         actions={
-          <Button size="sm" onClick={handleNew} className="gap-1.5 font-semibold">
-            <Plus className="w-3.5 h-3.5" />
-            Novo Modelo
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => handleQuickPreviewBuiltIn('multimarcas')}
+              className="gap-1.5 font-semibold border-blue-500/40 text-blue-700 dark:text-blue-400 hover:bg-blue-500/10"
+            >
+              <Eye className="w-3.5 h-3.5" />
+              Prévia: Multimarcas
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => handleQuickPreviewBuiltIn('eletrica')}
+              className="gap-1.5 font-semibold border-teal-500/40 text-teal-700 dark:text-teal-400 hover:bg-teal-500/10"
+            >
+              <Eye className="w-3.5 h-3.5" />
+              Prévia: Elétricas
+            </Button>
+            <Button size="sm" onClick={handleNew} className="gap-1.5 font-semibold">
+              <Plus className="w-3.5 h-3.5" />
+              Novo Modelo
+            </Button>
+          </div>
         }
       />
 
@@ -459,10 +523,10 @@ export default function Contracts() {
         template={selectedTemplate}
       />
       
-      {/* Simple Preview Dialog */}
-      {previewOpen && previewUrl && (
-        <div className="fixed inset-0 z-50 bg-background/80 backdrop-blur-sm flex items-center justify-center p-4">
-          <Card className="w-full max-w-4xl max-h-[90vh] flex flex-col">
+      {/* Simple Preview Dialog (renderizado via portal acima da sidebar e cabeçalho) */}
+      {previewOpen && previewUrl && typeof document !== 'undefined' && createPortal(
+        <div className="fixed inset-0 z-[9999] bg-background/80 backdrop-blur-sm flex items-center justify-center p-4 overscroll-contain">
+          <Card className="w-full max-w-4xl max-h-[90vh] flex flex-col shadow-2xl">
             <CardHeader className="flex-shrink-0 flex flex-row items-center justify-between">
               <CardTitle className="flex items-center gap-2">
                 <FileText className="w-5 h-5 text-primary" />
@@ -472,12 +536,16 @@ export default function Contracts() {
                 ×
               </Button>
             </CardHeader>
-            <CardContent className="flex-1 min-h-0 p-0">
-              <iframe
-                src={previewUrl}
-                className="w-full h-[60vh] border-t"
-                title="Preview PDF"
-              />
+            <CardContent className="flex-1 min-h-0 p-3 overflow-y-auto bg-muted/30">
+              {previewBlob ? (
+                <PdfLivePreviewFrame blob={previewBlob} className="min-h-[60vh]" />
+              ) : (
+                <iframe
+                  src={previewUrl}
+                  className="w-full h-[60vh] border-t"
+                  title="Preview PDF"
+                />
+              )}
             </CardContent>
             <div className="p-4 border-t flex justify-end gap-2">
               <Button variant="outline" onClick={() => setPreviewOpen(false)}>
@@ -486,7 +554,7 @@ export default function Contracts() {
               <Button onClick={() => {
                 const link = document.createElement('a');
                 link.href = previewUrl;
-                link.download = 'modelo_teste.pdf';
+                link.download = previewFilename;
                 link.click();
               }}>
                 <Download className="w-4 h-4 mr-2" />
@@ -494,7 +562,8 @@ export default function Contracts() {
               </Button>
             </div>
           </Card>
-        </div>
+        </div>,
+        document.body
       )}
     </div>
   );
