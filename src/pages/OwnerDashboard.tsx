@@ -76,6 +76,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { Progress } from '@/components/ui/progress';
 import { ResellerControlPanel } from '@/components/dashboard/ResellerControlPanel';
 import { PendingCashInPanel, usePendingCashControl } from '@/components/dashboard/PendingCashInPanel';
+import { CashSandboxAndSalesSummary } from '@/components/dashboard/CashSandboxAndSalesSummary';
 
 function getCanonicalModelName(rawModel: string | null | undefined): string {
   if (!rawModel) return 'OUTROS MODELOS';
@@ -152,10 +153,11 @@ function OwnerDashboardContent() {
   const { data: stores = [] } = useStores();
   const { data: employees = [] } = useEmployees();
 
-  // Abas Executivas: caixa | a-receber | nfs | patio | revendedores | troca-estoque | vendedores | comprovantes | planilha
-  const [activeTab, setActiveTab] = useState<'caixa' | 'a-receber' | 'nfs' | 'patio' | 'revendedores' | 'troca-estoque' | 'vendedores' | 'comprovantes' | 'planilha'>(() => {
+  // Abas Executivas: caixa (inclui Fora do Caixa & Débitos) | nfs | patio | revendedores | troca-estoque | vendedores | comprovantes | planilha
+  const [activeTab, setActiveTab] = useState<'caixa' | 'nfs' | 'patio' | 'revendedores' | 'troca-estoque' | 'vendedores' | 'comprovantes' | 'planilha'>(() => {
     const requested = new URLSearchParams(window.location.search).get('tab');
-    const valid = ['caixa', 'a-receber', 'nfs', 'patio', 'revendedores', 'troca-estoque', 'vendedores', 'comprovantes', 'planilha'];
+    if (requested === 'a-receber') return 'caixa';
+    const valid = ['caixa', 'nfs', 'patio', 'revendedores', 'troca-estoque', 'vendedores', 'comprovantes', 'planilha'];
     return (valid.includes(requested || '') ? requested : 'caixa') as any;
   });
 
@@ -809,15 +811,7 @@ function OwnerDashboardContent() {
               className="rounded-xl text-xs font-semibold gap-1.5 py-2.5 px-3 data-[state=active]:bg-background data-[state=active]:text-foreground data-[state=active]:shadow-sm border border-transparent data-[state=active]:border-border/80 transition-all"
             >
               <DollarSign className="w-3.5 h-3.5 text-primary shrink-0" />
-              <span className="truncate">Caixa &amp; Margens</span>
-            </TabsTrigger>
-
-            <TabsTrigger
-              value="a-receber"
-              className="rounded-xl text-xs font-semibold gap-1.5 py-2.5 px-3 data-[state=active]:bg-background data-[state=active]:text-amber-700 dark:data-[state=active]:text-amber-400 data-[state=active]:shadow-sm border border-transparent data-[state=active]:border-amber-500/35 transition-all"
-            >
-              <Clock className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
-              <span className="truncate">Fora do Caixa &amp; Débitos</span>
+              <span className="truncate">Caixa, Margens &amp; Débitos</span>
               {(pendingCash.summary.pendingCount + pendingCash.summary.debtPendingCount) > 0 && (
                 <Badge className="ml-0.5 h-4 px-1.5 text-[10px] font-mono font-bold bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30 hover:bg-amber-500/20">
                   {pendingCash.summary.pendingCount + pendingCash.summary.debtPendingCount}
@@ -965,7 +959,7 @@ function OwnerDashboardContent() {
 
           {/* FAIXA RÁPIDA: O QUE AINDA NÃO ENTROU EM CAIXA */}
           <Card
-            onClick={() => setActiveTab('a-receber')}
+            onClick={() => document.getElementById('pending-cash-section')?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
             className="rounded-2xl border border-amber-500/35 bg-gradient-to-r from-amber-500/[0.08] via-card to-card shadow-xs hover:border-amber-500/60 transition-all cursor-pointer"
           >
             <CardContent className="p-3.5 sm:p-4 flex flex-wrap items-center justify-between gap-3">
@@ -1212,6 +1206,27 @@ function OwnerDashboardContent() {
               </Button>
             </div>
           )}
+
+          {/* SANDBOX DE CAIXA + RESUMO DE VENDAS COM COMPROVANTES */}
+          <CashSandboxAndSalesSummary sales={filteredSales} />
+
+          {/* CONTROLE COMPLETO DO QUE AINDA NÃO ENTROU EM CAIXA & DÉBITOS */}
+          <div id="pending-cash-section" className="scroll-mt-4">
+            <PendingCashInPanel
+              items={pendingCash.items}
+              summary={pendingCash.summary}
+              sales={filteredSales}
+              stores={stores}
+              activeScopeKey={activeScopeKey}
+              isSyncing={pendingCash.isSyncing}
+              onSyncCloud={pendingCash.syncFromCloud}
+              onMarkReceived={pendingCash.markReceived}
+              onReopenItem={pendingCash.reopenItem}
+              onUpdateDetails={pendingCash.updateItemDetails}
+              onAddManualEntry={pendingCash.addManualEntry}
+              onDeleteManualEntry={pendingCash.deleteManualEntry}
+            />
+          </div>
 
           {/* INTELIGÊNCIA COMERCIAL: MODELOS MAIS VENDIDOS & BANCOS LADO A LADO */}
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
@@ -1582,26 +1597,6 @@ function OwnerDashboardContent() {
               </div>
             </DialogContent>
           </Dialog>
-        </TabsContent>
-
-        {/* =================================================================== */}
-        {/* ABA 1B: CONTROLE DO QUE AINDA NÃO ENTROU EM CAIXA                   */}
-        {/* =================================================================== */}
-        <TabsContent value="a-receber" className="space-y-5 mt-0">
-          <PendingCashInPanel
-            items={pendingCash.items}
-            summary={pendingCash.summary}
-            sales={filteredSales}
-            stores={stores}
-            activeScopeKey={activeScopeKey}
-            isSyncing={pendingCash.isSyncing}
-            onSyncCloud={pendingCash.syncFromCloud}
-            onMarkReceived={pendingCash.markReceived}
-            onReopenItem={pendingCash.reopenItem}
-            onUpdateDetails={pendingCash.updateItemDetails}
-            onAddManualEntry={pendingCash.addManualEntry}
-            onDeleteManualEntry={pendingCash.deleteManualEntry}
-          />
         </TabsContent>
 
         {/* =================================================================== */}

@@ -879,7 +879,7 @@ export function SaleActionsMenu({ sale, vehicleName, storeName, resellerName }: 
                   onClick={() => setReactivateDialogOpen(true)}
                   className="cursor-pointer text-emerald-700 dark:text-emerald-400 font-semibold focus:text-emerald-800"
                 >
-                  <CheckCircle className="w-3.5 h-3.5 mr-2 text-emerald-600 shrink-0" />
+                  <CheckCircle2 className="w-3.5 h-3.5 mr-2 text-emerald-600 shrink-0" />
                   Reativar venda (Admin)
                 </DropdownMenuItem>
               )}
