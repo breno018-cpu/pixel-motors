@@ -119,6 +119,7 @@ export function SaleActionsMenu({ sale, vehicleName, storeName, resellerName }: 
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
   const [signDialogOpen, setSignDialogOpen] = useState(false);
   const [cancelDialogOpen, setCancelDialogOpen] = useState(false);
+  const [reactivateDialogOpen, setReactivateDialogOpen] = useState(false);
   const [editOpen, setEditOpen] = useState(false);
   const [operatorDialogOpen, setOperatorDialogOpen] = useState(false);
   const [selectedOperator, setSelectedOperator] = useState<string>('');
@@ -444,6 +445,31 @@ export function SaleActionsMenu({ sale, vehicleName, storeName, resellerName }: 
     },
     onError: () => {
       toast({ variant: 'destructive', title: 'Erro', description: 'Erro ao cancelar venda.' });
+    },
+  });
+
+  const reactivateSale = useMutation({
+    mutationFn: async () => {
+      if (!isAdmin) throw new Error('Apenas o Administrador pode reativar uma venda cancelada.');
+      const { error } = await supabase
+        .from('contracts')
+        .update({ status: 'concluido', updated_at: new Date().toISOString() })
+        .eq('id', sale.id);
+      if (error) throw error;
+      if (sale.vehicle_id) {
+        await supabase.from('vehicles').update({ status: 'vendido' }).eq('id', sale.vehicle_id);
+      }
+    },
+    onSuccess: () => {
+      window.dispatchEvent(new CustomEvent('dealflow:sales-updated'));
+      queryClient.invalidateQueries({ queryKey: ['contracts'] });
+      queryClient.invalidateQueries({ queryKey: ['contract-stats'] });
+      queryClient.invalidateQueries({ queryKey: ['vehicles'] });
+      queryClient.invalidateQueries({ queryKey: ['vehicle-stats'] });
+      toast({ title: 'Venda reativada!', description: 'Status atualizado para concluído e veículo marcado como vendido.' });
+    },
+    onError: (err: any) => {
+      toast({ variant: 'destructive', title: 'Erro', description: err?.message || 'Erro ao reativar venda.' });
     },
   });
 
@@ -844,10 +870,19 @@ export function SaleActionsMenu({ sale, vehicleName, storeName, resellerName }: 
             </>
           )}
 
-          {/* Cancelamento / Exclusão */}
-          {(canCancel || canDelete) && (
+          {/* Cancelamento / Reativação / Exclusão */}
+          {(canCancel || (isAdmin && sale.status === 'cancelado') || canDelete) && (
             <>
               <DropdownMenuSeparator />
+              {isAdmin && sale.status === 'cancelado' && (
+                <DropdownMenuItem
+                  onClick={() => setReactivateDialogOpen(true)}
+                  className="cursor-pointer text-emerald-700 dark:text-emerald-400 font-semibold focus:text-emerald-800"
+                >
+                  <CheckCircle className="w-3.5 h-3.5 mr-2 text-emerald-600 shrink-0" />
+                  Reativar venda (Admin)
+                </DropdownMenuItem>
+              )}
               {canCancel && (
                 <DropdownMenuItem
                   onClick={() => setCancelDialogOpen(true)}
@@ -933,6 +968,27 @@ export function SaleActionsMenu({ sale, vehicleName, storeName, resellerName }: 
             <AlertDialogCancel>Cancelar</AlertDialogCancel>
             <AlertDialogAction onClick={() => { markAsSigned.mutate(); setSignDialogOpen(false); }}>
               Confirmar
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      {/* Reactivate Confirmation (Admin only) */}
+      <AlertDialog open={reactivateDialogOpen} onOpenChange={setReactivateDialogOpen}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Reativar venda cancelada</AlertDialogTitle>
+            <AlertDialogDescription>
+              Deseja reativar a venda de {sale.buyer_name} ({sale.contract_number})? O status voltará para concluído e o veículo será marcado como vendido novamente.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Voltar</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={() => { reactivateSale.mutate(); setReactivateDialogOpen(false); }}
+              className="bg-emerald-600 text-white hover:bg-emerald-700"
+            >
+              Reativar Venda
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

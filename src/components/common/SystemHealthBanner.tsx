@@ -39,7 +39,10 @@ export function SystemHealthBanner() {
     };
   }, []);
 
-  const isSessionDisconnected = hydrated && !isLoading && Boolean(user) && !session?.access_token;
+  const isPublicFormRoute =
+    typeof window !== 'undefined' && window.location.pathname.startsWith('/faturamento');
+  const isSessionDisconnected =
+    !isPublicFormRoute && hydrated && !isLoading && Boolean(user) && !session?.access_token;
 
   if (isOnline && !isSessionDisconnected) return null;
 

@@ -73,6 +73,7 @@ import { SheetRowV9 } from '@/lib/dealershipSheetParser';
 import { cloudDeleteSale, cloudCancelSale, cloudSaveSheetRows } from '@/lib/cloudSalesSync';
 import { validateSellerSalesAccess } from '@/lib/salesScope';
 import { cn } from '@/lib/utils';
+import { useConfirm } from '@/contexts/ConfirmationContext';
 
 interface SaleManageModalProps {
   sale: any | null;
@@ -88,6 +89,7 @@ export function SaleManageModal({
   defaultTab = 'cadastro',
 }: SaleManageModalProps) {
   const { toast } = useToast();
+  const confirm = useConfirm();
   const queryClient = useQueryClient();
   const { data: stores = [] } = useStores();
   const { data: banks = [] } = useFinancingBanks();
@@ -625,11 +627,16 @@ export function SaleManageModal({
 
   const handleCancelSale = async () => {
     if (!sale) return;
-    const confirmed = window.confirm(
-      sale.status === 'concluido'
-        ? 'Esta venda está quitada. Deseja realmente cancelá-la? O veículo retornará ao estoque como disponível.'
-        : 'Deseja realmente cancelar esta venda? O veículo retornará ao estoque como disponível.'
-    );
+    const confirmed = await confirm({
+      title: sale.status === 'concluido' ? 'Cancelar Venda Quitada?' : 'Cancelar Esta Venda?',
+      description:
+        sale.status === 'concluido'
+          ? `A venda de ${buyerName || 'cliente'} (${sale.contract_number || ''}) está quitada. Ao cancelar, o veículo retornará ao estoque como disponível.`
+          : `Deseja realmente cancelar a venda de ${buyerName || 'cliente'} (${sale.contract_number || ''})? O veículo retornará ao estoque como disponível.`,
+      confirmText: 'Sim, Cancelar Venda',
+      cancelText: 'Voltar',
+      variant: 'warning',
+    });
     if (!confirmed) return;
 
     setIsSaving(true);
@@ -650,11 +657,59 @@ export function SaleManageModal({
     }
   };
 
+  const handleReactivateSale = async () => {
+    if (!sale || !isAdmin) {
+      toast({
+        variant: 'destructive',
+        title: 'Acesso Restrito',
+        description: 'Apenas o Administrador pode reativar uma venda cancelada.',
+      });
+      return;
+    }
+    const confirmed = await confirm({
+      title: 'Reativar Venda Cancelada?',
+      description: `Deseja reativar a venda de ${buyerName || 'cliente'} (${sale.contract_number || ''})? O status voltará para Quitado/Faturado e o veículo será marcado como vendido novamente.`,
+      confirmText: 'Sim, Reativar Venda',
+      cancelText: 'Voltar',
+      variant: 'default',
+    });
+    if (!confirmed) return;
+
+    setIsSaving(true);
+    try {
+      const { error: cErr } = await supabase
+        .from('contracts')
+        .update({ status: 'concluido', updated_at: new Date().toISOString() })
+        .eq('id', sale.id);
+      if (cErr) throw cErr;
+
+      if (sale.vehicle_id) {
+        await supabase.from('vehicles').update({ status: 'vendido' }).eq('id', sale.vehicle_id);
+      }
+
+      window.dispatchEvent(new CustomEvent('dealflow:sales-updated'));
+      queryClient.invalidateQueries({ queryKey: ['contracts'] });
+      queryClient.invalidateQueries({ queryKey: ['contract-stats'] });
+      queryClient.invalidateQueries({ queryKey: ['vehicles'] });
+
+      toast({ title: 'Venda reativada!', description: `${buyerName || 'Venda'} reativada e veículo marcado como vendido.` });
+      onOpenChange(false);
+    } catch (err: any) {
+      toast({ variant: 'destructive', title: 'Erro ao reativar', description: err?.message || 'Falha na operação.' });
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
   const handleDeleteSale = async () => {
     if (!sale) return;
-    const confirmed = window.confirm(
-      'TEM CERTEZA QUE DESEJA EXCLUIR ESTA VENDA DEFINITIVAMENTE? Esta ação não pode ser desfeita e será sincronizada com todos os usuários.'
-    );
+    const confirmed = await confirm({
+      title: 'Excluir Venda Definitivamente?',
+      description: `Tem certeza que deseja excluir a venda de ${buyerName || 'cliente'} (${sale.contract_number || ''})? Esta ação não pode ser desfeita e o veículo será liberado no estoque para todos os usuários.`,
+      confirmText: 'Sim, Excluir Venda',
+      cancelText: 'Cancelar',
+      variant: 'destructive',
+    });
     if (!confirmed) return;
 
     setIsSaving(true);
@@ -1030,7 +1085,21 @@ export function SaleManageModal({
               <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                 <div className="space-y-1.5">
                   <Label className="text-xs font-bold">Status da Venda</Label>
-                  <Select value={saleStatus} onValueChange={setSaleStatus}>
+                  <Select
+                    value={saleStatus}
+                    onValueChange={(val) => {
+                      if (sale?.status === 'cancelado' && val !== 'cancelado' && !isAdmin) {
+                        toast({
+                          variant: 'destructive',
+                          title: 'Acesso Restrito',
+                          description: 'Apenas o Administrador pode reativar uma venda cancelada.',
+                        });
+                        return;
+                      }
+                      setSaleStatus(val);
+                    }}
+                    disabled={sale?.status === 'cancelado' && !isAdmin}
+                  >
                     <SelectTrigger className="h-10 text-xs font-bold">
                       <SelectValue />
                     </SelectTrigger>
@@ -1042,6 +1111,11 @@ export function SaleManageModal({
                       <SelectItem value="cancelado">Cancelado</SelectItem>
                     </SelectContent>
                   </Select>
+                  {sale?.status === 'cancelado' && !isAdmin && (
+                    <p className="text-[10px] text-amber-600 dark:text-amber-400 font-medium">
+                      Somente o Administrador pode reativar uma venda cancelada.
+                    </p>
+                  )}
                 </div>
 
                 <div className="space-y-1.5">
@@ -1410,6 +1484,19 @@ export function SaleManageModal({
         {/* Rodapé do Modal com Ações Rápidas de Dono/Gestor */}
         <DialogFooter className="px-6 py-3 border-t bg-muted/20 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
+            {isAdmin && sale?.status === 'cancelado' && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={handleReactivateSale}
+                disabled={isSaving}
+                className="h-8 text-xs font-semibold text-emerald-700 dark:text-emerald-400 border-emerald-500/40 hover:bg-emerald-500/10 gap-1.5"
+              >
+                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                Reativar Venda
+              </Button>
+            )}
             {isPowerUser && sale?.status !== 'cancelado' && (
               <Button
                 type="button"

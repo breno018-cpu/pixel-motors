@@ -18,7 +18,11 @@ import {
   Banknote,
   FileSpreadsheet,
   Filter,
+  Paperclip,
+  LayoutGrid,
+  List,
 } from 'lucide-react';
+import { SaleReceiptsModal } from '@/components/sales/SaleReceiptsModal';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -49,7 +53,15 @@ import { formatStoreShortName } from '@/lib/storeResolution';
 import { resolveStoreToKey } from '@/contexts/DealershipScopeContext';
 import type { ConsolidatedSaleItem } from '@/hooks/useConsolidatedSales';
 import {
+  fetchAllCloudReceiptsMap,
+  getSaleReceipts,
+  type PaymentReceipt,
+} from '@/components/sales/ReceiptAttachmentManager';
+import { reconcileSaleReceipts } from '@/lib/receiptOcrParser';
+import {
   CATEGORY_LABELS,
+  DEBIT_CATEGORIES,
+  RECEIVABLE_CATEGORIES,
   buildUnifiedPendingCashItems,
   fetchCloudPendingCashState,
   formatIsoToBR,
@@ -59,8 +71,10 @@ import {
   saveLocalPendingCashState,
   type ManualPendingCashEntry,
   type PendingCashCategory,
+  type PendingCashDirection,
   type PendingCashStatus,
   type PendingCashStoreState,
+  type SaleReceiptAuditInfo,
   type UnifiedPendingCashItem,
 } from '@/lib/pendingCashManager';
 
@@ -84,13 +98,18 @@ export function usePendingCashControl(
   searchQuery: string
 ) {
   const [state, setState] = useState<PendingCashStoreState>(() => loadLocalPendingCashState());
+  const [cloudReceiptsMap, setCloudReceiptsMap] = useState<Record<string, PaymentReceipt[]>>({});
   const [isSyncing, setIsSyncing] = useState(false);
 
   const syncFromCloud = useCallback(async () => {
     setIsSyncing(true);
     try {
       const local = loadLocalPendingCashState();
-      const cloud = await fetchCloudPendingCashState();
+      const [cloud, receiptsMap] = await Promise.all([
+        fetchCloudPendingCashState(),
+        fetchAllCloudReceiptsMap().catch(() => ({} as Record<string, PaymentReceipt[]>)),
+      ]);
+      setCloudReceiptsMap(receiptsMap);
       if (cloud) {
         const merged = mergePendingCashStates(local, cloud);
         saveLocalPendingCashState(merged);
@@ -281,9 +300,47 @@ export function usePendingCashControl(
     [commitState]
   );
 
+  const receiptAuditBySaleId = useMemo(() => {
+    const out: Record<string, SaleReceiptAuditInfo> = {};
+    filteredSales.forEach((sale) => {
+      const cloudList = cloudReceiptsMap[sale.id] || [];
+      const localList = getSaleReceipts(sale.id);
+      const rawReceipts = cloudList.length > 0 ? cloudList : localList;
+      const realReceipts = rawReceipts.filter(
+        (r) =>
+          r &&
+          r.url &&
+          (r.url.startsWith('data:') ||
+            r.url.startsWith('http') ||
+            r.url.startsWith('blob:') ||
+            r.url.startsWith('/'))
+      );
+      const rec = reconcileSaleReceipts(
+        {
+          total: Number(sale.valor) || 0,
+          pix: Number(sale.pix) || 0,
+          dinheiro: Number(sale.dinheiro) || 0,
+          cartao: Number(sale.cartao) || 0,
+          financiamento: Number(sale.financiamento) || 0,
+          carta_credito: Number(sale.carta_credito) || 0,
+          banco: sale.banco,
+        },
+        realReceipts
+      );
+      out[sale.id] = {
+        receiptCount: realReceipts.length,
+        provenTotal: rec.provenTotal,
+        missingTotal: rec.missingTotal,
+        missingPix: rec.missingPix,
+        overallStatus: rec.overallStatus,
+      };
+    });
+    return out;
+  }, [filteredSales, cloudReceiptsMap]);
+
   const items = useMemo(
-    () => buildUnifiedPendingCashItems(filteredSales, state, activeScopeKey, searchQuery),
-    [filteredSales, state, activeScopeKey, searchQuery]
+    () => buildUnifiedPendingCashItems(filteredSales, state, activeScopeKey, searchQuery, receiptAuditBySaleId),
+    [filteredSales, state, activeScopeKey, searchQuery, receiptAuditBySaleId]
   );
 
   const summary = useMemo(() => {
@@ -296,29 +353,49 @@ export function usePendingCashControl(
     let cardConsortiumBoletoPending = 0;
     let manualPending = 0;
 
+    let totalDebtPendingAmount = 0;
+    let totalDebtPaidAmount = 0;
+    let debtPendingCount = 0;
+    let debtOverdueCount = 0;
+    let debtOverdueAmount = 0;
+
     items.forEach((item) => {
-      totalReceivedAmount += item.receivedAmount;
-      if (item.status !== 'recebido' && item.remainingAmount > 0.01) {
-        totalPendingAmount += item.remainingAmount;
-        pendingCount += 1;
-
-        if (item.isOverdue) {
-          overdueCount += 1;
-          overdueAmount += item.remainingAmount;
+      const isDebt = item.direction === 'pagar';
+      if (isDebt) {
+        totalDebtPaidAmount += item.receivedAmount;
+        if (item.status !== 'recebido' && item.remainingAmount > 0.01) {
+          totalDebtPendingAmount += item.remainingAmount;
+          debtPendingCount += 1;
+          if (item.isOverdue) {
+            debtOverdueCount += 1;
+            debtOverdueAmount += item.remainingAmount;
+          }
         }
+      } else {
+        totalReceivedAmount += item.receivedAmount;
+        if (item.status !== 'recebido' && item.remainingAmount > 0.01) {
+          totalPendingAmount += item.remainingAmount;
+          pendingCount += 1;
 
-        if (item.source === 'manual') {
-          manualPending += item.remainingAmount;
-        } else if (item.category === 'financiamento') {
-          financingPending += item.remainingAmount;
-        } else {
-          cardConsortiumBoletoPending += item.remainingAmount;
+          if (item.isOverdue) {
+            overdueCount += 1;
+            overdueAmount += item.remainingAmount;
+          }
+
+          if (item.source === 'manual') {
+            manualPending += item.remainingAmount;
+          } else if (item.category === 'financiamento') {
+            financingPending += item.remainingAmount;
+          } else {
+            cardConsortiumBoletoPending += item.remainingAmount;
+          }
         }
       }
     });
 
     const totalTracked = totalPendingAmount + totalReceivedAmount;
     const receivedPercent = totalTracked > 0 ? (totalReceivedAmount / totalTracked) * 100 : 0;
+    const netProjectedBalance = totalPendingAmount - totalDebtPendingAmount;
 
     return {
       totalPendingAmount,
@@ -331,6 +408,12 @@ export function usePendingCashControl(
       manualPending,
       totalTracked,
       receivedPercent,
+      totalDebtPendingAmount,
+      totalDebtPaidAmount,
+      debtPendingCount,
+      debtOverdueCount,
+      debtOverdueAmount,
+      netProjectedBalance,
     };
   }, [items]);
 
@@ -350,6 +433,7 @@ export function usePendingCashControl(
 interface PendingCashInPanelProps {
   items: UnifiedPendingCashItem[];
   summary: ReturnType<typeof usePendingCashControl>['summary'];
+  sales?: ConsolidatedSaleItem[];
   stores: Array<{ id: string; name: string; slug?: string; is_active?: boolean }>;
   activeScopeKey: string;
   isSyncing: boolean;
@@ -380,11 +464,18 @@ const CATEGORY_BADGE_STYLES: Record<PendingCashCategory, string> = {
   retorno_banco: 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border-emerald-500/30',
   bonus_fabrica: 'bg-teal-500/10 text-teal-700 dark:text-teal-400 border-teal-500/30',
   outros: 'bg-muted text-muted-foreground border-border',
+  fornecedor_fabrica: 'bg-rose-500/10 text-rose-700 dark:text-rose-400 border-rose-500/30',
+  imposto_guia: 'bg-red-500/10 text-red-700 dark:text-red-400 border-red-500/30',
+  comissao_folha: 'bg-orange-500/10 text-orange-700 dark:text-orange-400 border-orange-500/30',
+  aluguel_fixo: 'bg-amber-500/10 text-amber-700 dark:text-amber-400 border-amber-500/30',
+  emprestimo_parcela: 'bg-fuchsia-500/10 text-fuchsia-700 dark:text-fuchsia-400 border-fuchsia-500/30',
+  outros_debitos: 'bg-rose-500/10 text-rose-700 dark:text-rose-400 border-rose-500/30',
 };
 
 export function PendingCashInPanel({
   items,
   summary,
+  sales = [],
   stores,
   activeScopeKey,
   isSyncing,
@@ -397,12 +488,17 @@ export function PendingCashInPanel({
 }: PendingCashInPanelProps) {
   const { toast } = useToast();
 
+  const [directionFilter, setDirectionFilter] = useState<'all' | 'receber' | 'pagar'>('all');
   const [statusFilter, setStatusFilter] = useState<'pendentes' | 'parcial' | 'recebido' | 'all'>('pendentes');
   const [categoryFilter, setCategoryFilter] = useState<string>('all');
   const [localSearch, setLocalSearch] = useState('');
+  const [viewMode, setViewMode] = useState<'list' | 'grouped'>('list');
+  const [receiptSaleForModal, setReceiptSaleForModal] = useState<any | null>(null);
+  const [receiptModalOpen, setReceiptModalOpen] = useState(false);
 
-  // Modal Novo A Receber (Manual)
+  // Modal Novo Lançamento (A Receber ou Débito/Dívida)
   const [newModalOpen, setNewModalOpen] = useState(false);
+  const [newDirection, setNewDirection] = useState<PendingCashDirection>('receber');
   const [newTitle, setNewTitle] = useState('');
   const [newCategory, setNewCategory] = useState<PendingCashCategory>('entrada_pendente');
   const [newStoreKey, setNewStoreKey] = useState<string>(() => (activeScopeKey !== 'all' ? activeScopeKey : 'montes-claros'));
@@ -427,6 +523,7 @@ export function PendingCashInPanel({
   const visibleItems = useMemo(() => {
     const q = localSearch.trim().toLowerCase();
     return items.filter((item) => {
+      if (directionFilter !== 'all' && item.direction !== directionFilter) return false;
       if (statusFilter === 'pendentes' && item.status === 'recebido') return false;
       if (statusFilter === 'parcial' && item.status !== 'parcial') return false;
       if (statusFilter === 'recebido' && item.status !== 'recebido') return false;
@@ -442,12 +539,84 @@ export function PendingCashInPanel({
       }
       return true;
     });
-  }, [items, statusFilter, categoryFilter, localSearch]);
+  }, [items, directionFilter, statusFilter, categoryFilter, localSearch]);
 
-  const visibleRemainingTotal = useMemo(
-    () => visibleItems.reduce((acc, item) => acc + item.remainingAmount, 0),
-    [visibleItems]
-  );
+  const visibleNetTotals = useMemo(() => {
+    let rec = 0;
+    let debt = 0;
+    visibleItems.forEach((item) => {
+      if (item.direction === 'pagar') debt += item.remainingAmount;
+      else rec += item.remainingAmount;
+    });
+    return { rec, debt, net: rec - debt };
+  }, [visibleItems]);
+
+  const originGroups = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        origin: string;
+        direction: PendingCashDirection;
+        count: number;
+        totalRemaining: number;
+        overdueCount: number;
+        missingReceiptCount: number;
+      }
+    >();
+    visibleItems.forEach((item) => {
+      const key = `${item.direction}::${item.origin || 'Outros'}`;
+      const prev = map.get(key) || {
+        origin: item.origin || 'Outros',
+        direction: item.direction,
+        count: 0,
+        totalRemaining: 0,
+        overdueCount: 0,
+        missingReceiptCount: 0,
+      };
+      prev.count += 1;
+      prev.totalRemaining += item.remainingAmount;
+      if (item.isOverdue) prev.overdueCount += 1;
+      if (item.source === 'sale' && (!item.receiptAudit || item.receiptAudit.receiptCount === 0)) {
+        prev.missingReceiptCount += 1;
+      }
+      map.set(key, prev);
+    });
+    return Array.from(map.values()).sort((a, b) => b.totalRemaining - a.totalRemaining);
+  }, [visibleItems]);
+
+  const handleOpenSaleReceipts = (saleId?: string) => {
+    if (!saleId) return;
+    const sale = sales.find((s) => s.id === saleId);
+    if (!sale) return;
+    setReceiptSaleForModal({
+      id: sale.id,
+      contract_number: sale.contract_number,
+      buyer_name: sale.cliente,
+      buyer_cpf: sale.lead_mapping || '',
+      sale_price: sale.valor,
+      status: sale.is_permitted ? 'concluido' : 'pendente',
+      down_payment_pix: sale.pix || 0,
+      down_payment_cash: sale.dinheiro || 0,
+      down_payment_card: sale.cartao || 0,
+      financing_bank: sale.banco || null,
+      vehicle: {
+        brand: 'SHINERAY',
+        model: sale.modelo,
+        year: 2026,
+        chassis: sale.chassi,
+      },
+      external_data: {
+        vehicle_model_custom: sale.modelo,
+        pix: sale.pix || 0,
+        dinheiro: sale.dinheiro || 0,
+        cartao: sale.cartao || 0,
+        financiamento: sale.financiamento || 0,
+        carta_credito: sale.carta_credito || 0,
+        banco: sale.banco || null,
+      },
+    });
+    setReceiptModalOpen(true);
+  };
 
   const openEditModal = (item: UnifiedPendingCashItem) => {
     setEditingItem(item);
@@ -471,9 +640,10 @@ export function PendingCashInPanel({
     setEditingItem(null);
   };
 
-  const handleOpenNewModal = () => {
+  const handleOpenNewModal = (direction: PendingCashDirection = 'receber') => {
+    setNewDirection(direction);
     setNewTitle('');
-    setNewCategory('entrada_pendente');
+    setNewCategory(direction === 'pagar' ? 'fornecedor_fabrica' : 'entrada_pendente');
     setNewStoreKey(activeScopeKey !== 'all' ? activeScopeKey : activeStores[0] ? resolveStoreToKey(activeStores[0].id || activeStores[0].slug || activeStores[0].name) : 'all');
     setNewOrigin('');
     setNewRef('');
@@ -509,6 +679,7 @@ export function PendingCashInPanel({
     const storeName = matchedStore ? formatStoreShortName(matchedStore.name) : newStoreKey === 'all' ? 'Grupo / Geral' : newStoreKey;
 
     onAddManualEntry({
+      direction: newDirection,
       title: newTitle.trim(),
       category: newCategory,
       storeKey: newStoreKey,
@@ -525,8 +696,8 @@ export function PendingCashInPanel({
     });
 
     toast({
-      title: 'Lançamento adicionado',
-      description: `${formatCurrencyBRL(totalAmount - receivedAmount)} adicionado ao controle do que ainda não entrou em caixa.`,
+      title: newDirection === 'pagar' ? 'Débito / dívida registrado' : 'Recebível adicionado',
+      description: `${formatCurrencyBRL(totalAmount - receivedAmount)} adicionado ao controle ${newDirection === 'pagar' ? 'de débitos a pagar' : 'do que ainda não entrou em caixa'}.`,
     });
     setNewModalOpen(false);
   };
@@ -536,21 +707,23 @@ export function PendingCashInPanel({
       filename: `cockpit-a-receber-${getTodayIso()}`,
       title: 'Cockpit da Diretoria — Controle do que Ainda Não Entrou em Caixa',
       headers: [
+        'Tipo',
         'Data',
         'Origem',
-        'Cliente / Descrição',
+        'Cliente / Credor / Descrição',
         'Referência / Moto',
         'Unidade',
         'Categoria',
-        'Banco / Operadora',
+        'Banco / Credor',
         'Valor Total (R$)',
-        'Já Entrou (R$)',
-        'Falta Entrar (R$)',
-        'Previsão',
+        'Já Baixado (R$)',
+        'Saldo Restante (R$)',
+        'Previsão / Venc.',
         'Status',
         'Observação',
       ],
       rows: visibleItems.map((i) => [
+        i.direction === 'pagar' ? 'DÉBITO / A PAGAR' : 'A RECEBER',
         i.saleDateDisplay,
         i.source === 'sale' ? 'Venda Automática' : 'Lançamento Manual',
         i.title,
@@ -562,7 +735,7 @@ export function PendingCashInPanel({
         i.receivedAmount,
         i.remainingAmount,
         formatIsoToBR(i.expectedDate),
-        i.status === 'recebido' ? 'EM CAIXA' : i.status === 'parcial' ? 'PARCIAL' : i.isOverdue ? 'ATRASADO' : 'PENDENTE',
+        i.status === 'recebido' ? (i.direction === 'pagar' ? 'PAGO' : 'EM CAIXA') : i.status === 'parcial' ? 'PARCIAL' : i.isOverdue ? 'ATRASADO' : 'PENDENTE',
         i.notes || '',
       ]),
     });
@@ -573,7 +746,14 @@ export function PendingCashInPanel({
       {/* 1. CARDS EXECUTIVOS (KPIs) */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
         {/* Card Principal: Total Ainda Fora do Caixa */}
-        <Card className="rounded-2xl border border-amber-500/35 bg-gradient-to-br from-amber-500/[0.09] via-card to-card shadow-xs sm:col-span-2 lg:col-span-1">
+        <Card
+          onClick={() => {
+            setDirectionFilter('receber');
+            setStatusFilter('pendentes');
+            setCategoryFilter('all');
+          }}
+          className="cursor-pointer hover:border-amber-500/60 transition-all rounded-2xl border border-amber-500/35 bg-gradient-to-br from-amber-500/[0.09] via-card to-card shadow-xs sm:col-span-2 lg:col-span-1"
+        >
           <CardContent className="p-4 space-y-2">
             <div className="flex items-center justify-between">
               <span className="text-[10.5px] font-bold uppercase tracking-wider text-amber-700 dark:text-amber-400">
@@ -583,7 +763,7 @@ export function PendingCashInPanel({
                 <Clock className="w-4 h-4" />
               </div>
             </div>
-            <div className="text-xl sm:text-2xl font-black font-mono tabular-nums text-foreground leading-none">
+            <div className="text-lg xl:text-xl font-black font-mono tabular-nums tracking-tight text-foreground leading-none">
               {formatCurrencyBRL(summary.totalPendingAmount)}
             </div>
             <div className="flex items-center justify-between text-[11px] text-muted-foreground">
@@ -598,7 +778,14 @@ export function PendingCashInPanel({
         </Card>
 
         {/* Card 2: Financiamentos a Cair */}
-        <Card className="rounded-2xl border border-blue-500/20 bg-card shadow-xs">
+        <Card
+          onClick={() => {
+            setDirectionFilter('receber');
+            setStatusFilter('pendentes');
+            setCategoryFilter('financiamento');
+          }}
+          className="cursor-pointer hover:border-blue-500/50 transition-all rounded-2xl border border-blue-500/20 bg-card shadow-xs"
+        >
           <CardContent className="p-4 space-y-2">
             <div className="flex items-center justify-between">
               <span className="text-[10.5px] font-bold uppercase tracking-wider text-muted-foreground">
@@ -608,51 +795,84 @@ export function PendingCashInPanel({
                 <Landmark className="w-4 h-4" />
               </div>
             </div>
-            <div className="text-xl font-black font-mono tabular-nums text-foreground leading-none">
+            <div className="text-lg xl:text-xl font-black font-mono tabular-nums tracking-tight text-foreground leading-none">
               {formatCurrencyBRL(summary.financingPending)}
             </div>
             <p className="text-[11px] text-muted-foreground">Repasses bancários pendentes</p>
           </CardContent>
         </Card>
 
-        {/* Card 3: Cartão / Consórcio / Boleto */}
-        <Card className="rounded-2xl border border-purple-500/20 bg-card shadow-xs">
+        {/* Card 3: Saldo Líquido Projetado (A Receber - Débitos) */}
+        <Card
+          className={`rounded-2xl border shadow-xs ${
+            summary.netProjectedBalance >= 0
+              ? 'border-emerald-500/25 bg-emerald-500/[0.04]'
+              : 'border-rose-500/30 bg-rose-500/[0.05]'
+          }`}
+        >
           <CardContent className="p-4 space-y-2">
             <div className="flex items-center justify-between">
               <span className="text-[10.5px] font-bold uppercase tracking-wider text-muted-foreground">
-                Cartão / Consórcio
+                Saldo Líquido Projetado
               </span>
-              <div className="w-7 h-7 rounded-lg bg-purple-500/10 text-purple-600 dark:text-purple-400 flex items-center justify-center">
-                <CreditCard className="w-4 h-4" />
+              <div className="w-7 h-7 rounded-lg bg-primary/10 text-primary flex items-center justify-center">
+                <Landmark className="w-4 h-4" />
               </div>
             </div>
-            <div className="text-xl font-black font-mono tabular-nums text-foreground leading-none">
-              {formatCurrencyBRL(summary.cardConsortiumBoletoPending)}
+            <div
+              className={`text-lg xl:text-xl font-black font-mono tabular-nums tracking-tight leading-none ${
+                summary.netProjectedBalance >= 0
+                  ? 'text-emerald-700 dark:text-emerald-400'
+                  : 'text-rose-600 dark:text-rose-400'
+              }`}
+            >
+              {formatCurrencyBRL(summary.netProjectedBalance)}
             </div>
-            <p className="text-[11px] text-muted-foreground">Operadoras, cartas e boletos</p>
+            <p className="text-[11px] text-muted-foreground">A Receber − Débitos em aberto</p>
           </CardContent>
         </Card>
 
-        {/* Card 4: Avulsos & Saldos */}
-        <Card className="rounded-2xl border border-rose-500/20 bg-card shadow-xs">
+        {/* Card 4: Débitos / Dívidas (A Pagar) */}
+        <Card
+          onClick={() => {
+            setDirectionFilter('pagar');
+            setStatusFilter('pendentes');
+            setCategoryFilter('all');
+          }}
+          className="cursor-pointer hover:border-rose-500/60 transition-all rounded-2xl border border-rose-500/30 bg-gradient-to-br from-rose-500/[0.07] via-card to-card shadow-xs"
+        >
           <CardContent className="p-4 space-y-2">
             <div className="flex items-center justify-between">
-              <span className="text-[10.5px] font-bold uppercase tracking-wider text-muted-foreground">
-                Saldos &amp; Avulsos
+              <span className="text-[10.5px] font-bold uppercase tracking-wider text-rose-700 dark:text-rose-400">
+                Débitos / A Pagar
               </span>
-              <div className="w-7 h-7 rounded-lg bg-rose-500/10 text-rose-600 dark:text-rose-400 flex items-center justify-center">
+              <div className="w-7 h-7 rounded-lg bg-rose-500/15 text-rose-600 dark:text-rose-400 flex items-center justify-center">
                 <Banknote className="w-4 h-4" />
               </div>
             </div>
-            <div className="text-xl font-black font-mono tabular-nums text-foreground leading-none">
-              {formatCurrencyBRL(summary.manualPending)}
+            <div className="text-lg xl:text-xl font-black font-mono tabular-nums tracking-tight text-rose-700 dark:text-rose-400 leading-none">
+              {formatCurrencyBRL(summary.totalDebtPendingAmount)}
             </div>
-            <p className="text-[11px] text-muted-foreground">Entradas, revendedores e plus</p>
+            <div className="flex items-center justify-between text-[11px] text-muted-foreground">
+              <span>{summary.debtPendingCount} {summary.debtPendingCount === 1 ? 'débito' : 'débitos'}</span>
+              {summary.debtOverdueCount > 0 && (
+                <Badge variant="outline" className="text-[10px] font-bold bg-rose-500/15 text-rose-600 border-rose-500/30 px-1.5 py-0">
+                  {summary.debtOverdueCount} vencido{summary.debtOverdueCount > 1 ? 's' : ''}
+                </Badge>
+              )}
+            </div>
           </CardContent>
         </Card>
 
         {/* Card 5: Já Confirmado no Caixa */}
-        <Card className="rounded-2xl border border-emerald-500/25 bg-card shadow-xs">
+        <Card
+          onClick={() => {
+            setDirectionFilter('all');
+            setStatusFilter('recebido');
+            setCategoryFilter('all');
+          }}
+          className="cursor-pointer hover:border-emerald-500/50 transition-all rounded-2xl border border-emerald-500/25 bg-card shadow-xs"
+        >
           <CardContent className="p-4 space-y-2">
             <div className="flex items-center justify-between">
               <span className="text-[10.5px] font-bold uppercase tracking-wider text-emerald-700 dark:text-emerald-400">
@@ -662,7 +882,7 @@ export function PendingCashInPanel({
                 <CheckCircle2 className="w-4 h-4" />
               </div>
             </div>
-            <div className="text-xl font-black font-mono tabular-nums text-emerald-700 dark:text-emerald-400 leading-none">
+            <div className="text-lg xl:text-xl font-black font-mono tabular-nums tracking-tight text-emerald-700 dark:text-emerald-400 leading-none">
               {formatCurrencyBRL(summary.totalReceivedAmount)}
             </div>
             <p className="text-[11px] text-muted-foreground">
@@ -711,7 +931,16 @@ export function PendingCashInPanel({
 
               <Button
                 size="sm"
-                onClick={handleOpenNewModal}
+                onClick={() => handleOpenNewModal('pagar')}
+                className="h-8 text-xs gap-1.5 rounded-lg font-semibold bg-rose-600 hover:bg-rose-700 text-white shadow-xs"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                Novo Débito / Dívida
+              </Button>
+
+              <Button
+                size="sm"
+                onClick={() => handleOpenNewModal('receber')}
                 className="h-8 text-xs gap-1.5 rounded-lg font-semibold bg-amber-600 hover:bg-amber-700 text-white shadow-xs"
               >
                 <Plus className="w-3.5 h-3.5" />
@@ -722,13 +951,39 @@ export function PendingCashInPanel({
 
           {/* Barra de Filtros */}
           <div className="pt-3 flex flex-wrap items-center gap-2">
+            {/* Pílulas de Direção (Tudo / A Receber / Débitos) */}
+            <div className="inline-flex items-center p-0.5 rounded-xl bg-muted border border-border/60">
+              {(
+                [
+                  { key: 'all', label: 'Tudo' },
+                  { key: 'receber', label: `A Receber (${summary.pendingCount})` },
+                  { key: 'pagar', label: `Débitos (${summary.debtPendingCount})` },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.key}
+                  type="button"
+                  onClick={() => setDirectionFilter(opt.key)}
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold transition-all ${
+                    directionFilter === opt.key
+                      ? opt.key === 'pagar'
+                        ? 'bg-rose-600 text-white shadow-xs'
+                        : 'bg-background text-foreground shadow-xs'
+                      : 'text-muted-foreground hover:text-foreground'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+
             {/* Pílulas de Status */}
             <div className="inline-flex items-center p-0.5 rounded-xl bg-muted border border-border/60">
               {(
                 [
-                  { key: 'pendentes', label: `Fora do Caixa (${summary.pendingCount})` },
+                  { key: 'pendentes', label: `Em Aberto (${summary.pendingCount + summary.debtPendingCount})` },
                   { key: 'parcial', label: 'Parciais' },
-                  { key: 'recebido', label: 'Já Entrou' },
+                  { key: 'recebido', label: 'Liquidados' },
                   { key: 'all', label: 'Todos' },
                 ] as const
               ).map((opt) => (
@@ -756,16 +1011,22 @@ export function PendingCashInPanel({
                 </SelectTrigger>
                 <SelectContent>
                   <SelectItem value="all">Todas as Categorias</SelectItem>
-                  <SelectItem value="financiamento">Financiamento</SelectItem>
-                  <SelectItem value="cartao">Cartão</SelectItem>
-                  <SelectItem value="consorcio">Consórcio / Carta</SelectItem>
-                  <SelectItem value="boleto">Boleto / Prazo</SelectItem>
+                  <SelectItem value="fornecedor_fabrica">Débito: Fornecedor / Fábrica</SelectItem>
+                  <SelectItem value="imposto_guia">Débito: Impostos / Guias / DAS</SelectItem>
+                  <SelectItem value="comissao_folha">Débito: Comissões / Folha</SelectItem>
+                  <SelectItem value="aluguel_fixo">Débito: Aluguel / Contas Fixas</SelectItem>
+                  <SelectItem value="emprestimo_parcela">Débito: Empréstimo / Financiamento</SelectItem>
+                  <SelectItem value="outros_debitos">Débito: Outros Débitos</SelectItem>
+                  <SelectItem value="financiamento">Receber: Financiamento</SelectItem>
+                  <SelectItem value="cartao">Receber: Cartão</SelectItem>
+                  <SelectItem value="consorcio">Receber: Consórcio / Carta</SelectItem>
+                  <SelectItem value="boleto">Receber: Boleto / Prazo</SelectItem>
                   <SelectItem value="manual_only">Somente Lançamentos Manuais</SelectItem>
-                  <SelectItem value="entrada_pendente">Saldo de Entrada</SelectItem>
-                  <SelectItem value="revendedor">Repasse Revendedor</SelectItem>
-                  <SelectItem value="retorno_banco">Retorno / Plus Banco</SelectItem>
-                  <SelectItem value="bonus_fabrica">Bônus / Garantia</SelectItem>
-                  <SelectItem value="outros">Outros</SelectItem>
+                  <SelectItem value="entrada_pendente">Receber: Saldo de Entrada</SelectItem>
+                  <SelectItem value="revendedor">Receber: Repasse Revendedor</SelectItem>
+                  <SelectItem value="retorno_banco">Receber: Retorno / Plus Banco</SelectItem>
+                  <SelectItem value="bonus_fabrica">Receber: Bônus / Garantia</SelectItem>
+                  <SelectItem value="outros">Receber: Outros</SelectItem>
                 </SelectContent>
               </Select>
             </div>
@@ -776,21 +1037,125 @@ export function PendingCashInPanel({
               <Input
                 value={localSearch}
                 onChange={(e) => setLocalSearch(e.target.value)}
-                placeholder="Filtrar banco, cliente, chassi..."
+                placeholder="Filtrar banco, credor, cliente..."
                 className="h-8 pl-8 text-xs rounded-lg bg-background"
               />
             </div>
 
-            <div className="ml-auto text-xs text-muted-foreground hidden md:flex items-center gap-1.5">
-              <span>Falta entrar na visão atual:</span>
-              <span className="font-mono font-black text-amber-700 dark:text-amber-400">
-                {formatCurrencyBRL(visibleRemainingTotal)}
-              </span>
+            <div className="ml-auto flex items-center gap-2">
+              <div className="text-xs text-muted-foreground hidden md:flex items-center gap-2">
+                {visibleNetTotals.rec > 0 && (
+                  <span>
+                    Receber:{' '}
+                    <strong className="font-mono text-amber-700 dark:text-amber-400">
+                      {formatCurrencyBRL(visibleNetTotals.rec)}
+                    </strong>
+                  </span>
+                )}
+                {visibleNetTotals.debt > 0 && (
+                  <span>
+                    Débitos:{' '}
+                    <strong className="font-mono text-rose-600 dark:text-rose-400">
+                      -{formatCurrencyBRL(visibleNetTotals.debt)}
+                    </strong>
+                  </span>
+                )}
+              </div>
+
+              <div className="inline-flex items-center p-0.5 rounded-xl bg-muted border border-border/60">
+                <button
+                  type="button"
+                  onClick={() => setViewMode('list')}
+                  className={`px-2 py-1 rounded-lg text-[11px] font-semibold flex items-center gap-1 transition-all ${
+                    viewMode === 'list' ? 'bg-background text-foreground shadow-xs' : 'text-muted-foreground hover:text-foreground'
+                  }`}
+                  title="Visualização em lista detalhada"
+                >
+                  <List className="w-3 h-3" />
+                  Lista
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setViewMode('grouped')}
+                  className={`px-2 py-1 rounded-lg text-[11px] font-semibold flex items-center gap-1 transition-all ${
+                    viewMode === 'grouped' ? 'bg-background text-foreground shadow-xs' : 'text-muted-foreground hover:text-foreground'
+                  }`}
+                  title="Agrupar por Banco, Devedor ou Credor"
+                >
+                  <LayoutGrid className="w-3 h-3" />
+                  Por Banco / Origem
+                </button>
+              </div>
             </div>
           </div>
         </CardHeader>
 
         <CardContent className="p-0">
+          {viewMode === 'grouped' ? (
+            <div className="p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+              {originGroups.length === 0 ? (
+                <div className="col-span-full py-10 text-center text-xs text-muted-foreground">
+                  Nenhum lançamento encontrado para os filtros selecionados.
+                </div>
+              ) : (
+                originGroups.map((grp) => (
+                  <button
+                    key={`${grp.direction}-${grp.origin}`}
+                    type="button"
+                    onClick={() => {
+                      setLocalSearch(grp.origin);
+                      setDirectionFilter(grp.direction);
+                      setViewMode('list');
+                    }}
+                    className={`p-3.5 rounded-xl border text-left transition-all hover:shadow-xs ${
+                      grp.direction === 'pagar'
+                        ? 'border-rose-500/30 bg-rose-500/[0.04] hover:border-rose-500/60'
+                        : 'border-border bg-muted/20 hover:border-primary/40 hover:bg-muted/40'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <Badge
+                        variant="outline"
+                        className={`text-[9.5px] font-black px-1.5 py-0 ${
+                          grp.direction === 'pagar'
+                            ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/40'
+                            : 'bg-amber-500/10 text-amber-700 dark:text-amber-400 border-amber-500/30'
+                        }`}
+                      >
+                        {grp.direction === 'pagar' ? 'DÉBITO' : 'A RECEBER'}
+                      </Badge>
+                      <span className="text-[11px] font-semibold text-muted-foreground">
+                        {grp.count} {grp.count === 1 ? 'item' : 'itens'}
+                      </span>
+                    </div>
+                    <div className="font-bold text-xs text-foreground mt-2 truncate" title={grp.origin}>
+                      {grp.origin}
+                    </div>
+                    <div
+                      className={`text-lg font-black font-mono mt-1 ${
+                        grp.direction === 'pagar'
+                          ? 'text-rose-600 dark:text-rose-400'
+                          : 'text-amber-700 dark:text-amber-400'
+                      }`}
+                    >
+                      {grp.direction === 'pagar' ? '-' : ''}
+                      {formatCurrencyBRL(grp.totalRemaining)}
+                    </div>
+                    <div className="flex items-center justify-between text-[10px] text-muted-foreground mt-2 pt-2 border-t border-border/50">
+                      <span>
+                        {grp.missingReceiptCount > 0
+                          ? `${grp.missingReceiptCount} sem comprovante`
+                          : grp.overdueCount > 0
+                            ? `${grp.overdueCount} atrasado(s)`
+                            : 'Clique para detalhar'}
+                      </span>
+                      <span className="font-semibold text-primary">Abrir →</span>
+                    </div>
+                  </button>
+                ))
+              )}
+            </div>
+          ) : (
           <div className="overflow-x-auto">
             <Table>
               <TableHeader className="bg-muted/40">
@@ -867,17 +1232,46 @@ export function PendingCashInPanel({
                             Obs: {item.notes}
                           </div>
                         )}
+                        {item.source === 'sale' && item.receiptAudit && (
+                          <div className="text-[10px] mt-0.5 flex items-center gap-1">
+                            {item.receiptAudit.overallStatus === 'justified' ? (
+                              <span className="text-emerald-600 dark:text-emerald-400 font-semibold">
+                                Comprovante 100% ({item.receiptAudit.receiptCount} anexo{item.receiptAudit.receiptCount === 1 ? '' : 's'})
+                              </span>
+                            ) : item.receiptAudit.receiptCount > 0 ? (
+                              <span className="text-amber-700 dark:text-amber-400 font-semibold">
+                                Comprovado {formatCurrencyBRL(item.receiptAudit.provenTotal)} • Falta {formatCurrencyBRL(item.receiptAudit.missingTotal)}
+                              </span>
+                            ) : (
+                              <span className="text-rose-600 dark:text-rose-400 font-medium">
+                                Sem comprovante anexado
+                              </span>
+                            )}
+                          </div>
+                        )}
                       </TableCell>
 
                       {/* Categoria / Origem */}
                       <TableCell>
                         <div className="flex flex-col items-start gap-1">
-                          <Badge
-                            variant="outline"
-                            className={`text-[10px] font-bold px-2 py-0 ${CATEGORY_BADGE_STYLES[item.category]}`}
-                          >
-                            {item.categoryLabel}
-                          </Badge>
+                          <div className="flex items-center gap-1">
+                            <Badge
+                              variant="outline"
+                              className={`text-[9.5px] font-black px-1.5 py-0 ${
+                                item.direction === 'pagar'
+                                  ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/40'
+                                  : 'bg-amber-500/10 text-amber-700 dark:text-amber-400 border-amber-500/30'
+                              }`}
+                            >
+                              {item.direction === 'pagar' ? 'DÉBITO' : 'RECEBER'}
+                            </Badge>
+                            <Badge
+                              variant="outline"
+                              className={`text-[10px] font-bold px-2 py-0 ${CATEGORY_BADGE_STYLES[item.category]}`}
+                            >
+                              {item.categoryLabel}
+                            </Badge>
+                          </div>
                           <span className="text-[10.5px] font-medium text-muted-foreground truncate max-w-[160px]" title={item.origin}>
                             {item.origin}
                           </span>
@@ -899,12 +1293,21 @@ export function PendingCashInPanel({
                         )}
                       </TableCell>
 
-                      {/* Falta Entrar */}
+                      {/* Falta Entrar / Pagar */}
                       <TableCell className="text-right font-mono font-black whitespace-nowrap">
                         {item.status === 'recebido' ? (
                           <span className="text-emerald-600 dark:text-emerald-400 text-[11px]">R$ 0,00</span>
                         ) : (
-                          <span className={item.isOverdue ? 'text-rose-600 dark:text-rose-400' : 'text-amber-700 dark:text-amber-400'}>
+                          <span
+                            className={
+                              item.direction === 'pagar'
+                                ? 'text-rose-600 dark:text-rose-400'
+                                : item.isOverdue
+                                  ? 'text-rose-600 dark:text-rose-400'
+                                  : 'text-amber-700 dark:text-amber-400'
+                            }
+                          >
+                            {item.direction === 'pagar' ? '-' : ''}
                             {formatCurrencyBRL(item.remainingAmount)}
                           </span>
                         )}
@@ -914,7 +1317,7 @@ export function PendingCashInPanel({
                       <TableCell className="text-center whitespace-nowrap">
                         {item.status === 'recebido' ? (
                           <Badge variant="outline" className="bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border-emerald-500/30 text-[10px] font-bold">
-                            Em Caixa
+                            {item.direction === 'pagar' ? 'Pago' : 'Em Caixa'}
                           </Badge>
                         ) : item.isOverdue ? (
                           <Badge variant="outline" className="bg-rose-500/10 text-rose-700 dark:text-rose-400 border-rose-500/30 text-[10px] font-bold gap-1">
@@ -941,15 +1344,15 @@ export function PendingCashInPanel({
                               onClick={() => {
                                 onMarkReceived(item);
                                 toast({
-                                  title: 'Entrada confirmada no caixa!',
-                                  description: `${item.title} (${formatCurrencyBRL(item.remainingAmount)}) marcado como recebido.`,
+                                  title: item.direction === 'pagar' ? 'Débito quitado!' : 'Entrada confirmada no caixa!',
+                                  description: `${item.title} (${formatCurrencyBRL(item.remainingAmount)}) marcado como ${item.direction === 'pagar' ? 'pago' : 'recebido'}.`,
                                 });
                               }}
                               className="h-7 px-2.5 text-[11px] font-semibold bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg gap-1"
-                              title="Confirmar que o valor já entrou em caixa"
+                              title={item.direction === 'pagar' ? 'Confirmar pagamento deste débito' : 'Confirmar que o valor já entrou em caixa'}
                             >
                               <CheckCircle2 className="w-3 h-3" />
-                              Entrou
+                              {item.direction === 'pagar' ? 'Quitar' : 'Entrou'}
                             </Button>
                           ) : (
                             <Button
@@ -967,6 +1370,19 @@ export function PendingCashInPanel({
                             >
                               <RotateCcw className="w-3 h-3" />
                               Reabrir
+                            </Button>
+                          )}
+
+                          {item.source === 'sale' && item.saleId && sales.length > 0 && (
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onClick={() => handleOpenSaleReceipts(item.saleId)}
+                              className="h-7 px-2 text-[11px] rounded-lg gap-1"
+                              title="Ver ou anexar comprovante desta venda"
+                            >
+                              <Paperclip className="w-3 h-3" />
+                              <span className="hidden xl:inline">Comprovante</span>
                             </Button>
                           )}
 
@@ -1002,29 +1418,69 @@ export function PendingCashInPanel({
               </TableBody>
             </Table>
           </div>
+          )}
         </CardContent>
       </Card>
 
-      {/* MODAL: NOVO A RECEBER MANUAL */}
+      {/* MODAL: NOVO A RECEBER OU DÉBITO / DÍVIDA */}
       <Dialog open={newModalOpen} onOpenChange={setNewModalOpen}>
         <DialogContent className="w-[95vw] sm:max-w-lg rounded-2xl">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2 text-base">
-              <Plus className="w-4 h-4 text-amber-600" />
-              Novo Valor Ainda Fora do Caixa
+              <Plus className={`w-4 h-4 ${newDirection === 'pagar' ? 'text-rose-600' : 'text-amber-600'}`} />
+              {newDirection === 'pagar' ? 'Novo Débito / Dívida a Pagar' : 'Novo Valor a Receber'}
             </DialogTitle>
             <DialogDescription className="text-xs">
-              Cadastre saldos de entrada pendentes, repasses de revendedores, retornos/plus de banco, bônus de fábrica ou qualquer valor a receber.
+              {newDirection === 'pagar'
+                ? 'Registre fornecedores, impostos, comissões, aluguel, parcelas ou qualquer dívida a pagar.'
+                : 'Cadastre saldos de entrada pendentes, repasses de revendedores, retornos/plus de banco ou qualquer valor a receber.'}
             </DialogDescription>
           </DialogHeader>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 py-2">
+            <div className="sm:col-span-2 grid grid-cols-2 gap-2 p-1 rounded-xl bg-muted border border-border/60">
+              <button
+                type="button"
+                onClick={() => {
+                  setNewDirection('receber');
+                  setNewCategory('entrada_pendente');
+                }}
+                className={`py-1.5 rounded-lg text-xs font-bold transition-all ${
+                  newDirection === 'receber'
+                    ? 'bg-amber-600 text-white shadow-xs'
+                    : 'text-muted-foreground hover:text-foreground'
+                }`}
+              >
+                A Receber (Entrada)
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setNewDirection('pagar');
+                  setNewCategory('fornecedor_fabrica');
+                }}
+                className={`py-1.5 rounded-lg text-xs font-bold transition-all ${
+                  newDirection === 'pagar'
+                    ? 'bg-rose-600 text-white shadow-xs'
+                    : 'text-muted-foreground hover:text-foreground'
+                }`}
+              >
+                Débito / Dívida (Saída)
+              </button>
+            </div>
+
             <div className="sm:col-span-2 space-y-1">
-              <Label className="text-xs font-semibold">Cliente / Descrição *</Label>
+              <Label className="text-xs font-semibold">
+                {newDirection === 'pagar' ? 'Credor / Descrição do Débito *' : 'Cliente / Descrição *'}
+              </Label>
               <Input
                 value={newTitle}
                 onChange={(e) => setNewTitle(e.target.value)}
-                placeholder="Ex: João Silva — Restante de entrada Jet 125"
+                placeholder={
+                  newDirection === 'pagar'
+                    ? 'Ex: Shineray Fábrica — Boleto remessa motos'
+                    : 'Ex: João Silva — Restante de entrada Jet 125'
+                }
                 className="h-9 text-xs"
               />
             </div>
@@ -1036,15 +1492,11 @@ export function PendingCashInPanel({
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="entrada_pendente">Saldo de Entrada</SelectItem>
-                  <SelectItem value="financiamento">Financiamento</SelectItem>
-                  <SelectItem value="revendedor">Repasse Revendedor</SelectItem>
-                  <SelectItem value="retorno_banco">Retorno / Plus Banco</SelectItem>
-                  <SelectItem value="cartao">Cartão</SelectItem>
-                  <SelectItem value="consorcio">Consórcio / Carta</SelectItem>
-                  <SelectItem value="boleto">Boleto / Prazo</SelectItem>
-                  <SelectItem value="bonus_fabrica">Bônus / Garantia</SelectItem>
-                  <SelectItem value="outros">Outros a Receber</SelectItem>
+                  {(newDirection === 'pagar' ? DEBIT_CATEGORIES : RECEIVABLE_CATEGORIES).map((cat) => (
+                    <SelectItem key={cat} value={cat}>
+                      {CATEGORY_LABELS[cat]}
+                    </SelectItem>
+                  ))}
                 </SelectContent>
               </Select>
             </div>
@@ -1070,7 +1522,9 @@ export function PendingCashInPanel({
             </div>
 
             <div className="space-y-1">
-              <Label className="text-xs font-semibold">Valor Total a Receber (R$) *</Label>
+              <Label className="text-xs font-semibold">
+                {newDirection === 'pagar' ? 'Valor Total do Débito (R$) *' : 'Valor Total a Receber (R$) *'}
+              </Label>
               <Input
                 value={newTotal}
                 onChange={(e) => setNewTotal(e.target.value)}
@@ -1080,7 +1534,9 @@ export function PendingCashInPanel({
             </div>
 
             <div className="space-y-1">
-              <Label className="text-xs font-semibold">Já Recebido (opcional)</Label>
+              <Label className="text-xs font-semibold">
+                {newDirection === 'pagar' ? 'Já Pago (opcional)' : 'Já Recebido (opcional)'}
+              </Label>
               <Input
                 value={newReceived}
                 onChange={(e) => setNewReceived(e.target.value)}
@@ -1134,8 +1590,16 @@ export function PendingCashInPanel({
             <Button variant="outline" size="sm" onClick={() => setNewModalOpen(false)}>
               Cancelar
             </Button>
-            <Button size="sm" onClick={handleCreateManual} className="bg-amber-600 hover:bg-amber-700 text-white">
-              Salvar Pendência
+            <Button
+              size="sm"
+              onClick={handleCreateManual}
+              className={
+                newDirection === 'pagar'
+                  ? 'bg-rose-600 hover:bg-rose-700 text-white'
+                  : 'bg-amber-600 hover:bg-amber-700 text-white'
+              }
+            >
+              {newDirection === 'pagar' ? 'Salvar Débito' : 'Salvar Pendência'}
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -1209,6 +1673,20 @@ export function PendingCashInPanel({
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      {receiptSaleForModal && (
+        <SaleReceiptsModal
+          open={receiptModalOpen}
+          onOpenChange={(open) => {
+            setReceiptModalOpen(open);
+            if (!open) {
+              void onSyncCloud();
+            }
+          }}
+          sale={receiptSaleForModal}
+          vehicleName={receiptSaleForModal.external_data?.vehicle_model_custom}
+        />
+      )}
     </div>
   );
 }

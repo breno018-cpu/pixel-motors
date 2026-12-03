@@ -508,6 +508,15 @@ export function resolveCounterReceiptBody(
   return out;
 }
 
+export function buildNfeDocumentName(customerName?: string | null): string {
+  const rawFirst = (customerName || 'Cliente').trim().split(/\s+/)[0] || 'Cliente';
+  const cleanFirst = rawFirst
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-zA-Z0-9_-]/g, '');
+  return `NFe ${cleanFirst || 'Cliente'}`;
+}
+
 export function generateCounterReceiptPdf(data: CounterReceiptData): void {
   const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
   const pageW = doc.internal.pageSize.getWidth();
@@ -655,6 +664,7 @@ export function generateCounterReceiptPdf(data: CounterReceiptData): void {
     { align: 'center' }
   );
 
-  const safeClient = (data.customerName || 'Cliente').replace(/[^a-zA-Z0-9]+/g, '_').slice(0, 28);
-  doc.save(`Recibo_Balcao_${data.receiptNumber}_${safeClient}.pdf`);
+  const nfeDocName = buildNfeDocumentName(data.customerName);
+  doc.setProperties({ title: nfeDocName });
+  doc.save(`${nfeDocName}.pdf`);
 }

@@ -3,6 +3,8 @@ import type { ConsolidatedSaleItem } from '@/hooks/useConsolidatedSales';
 import { getStoreDisplayName } from '@/lib/storeResolution';
 import { resolveStoreToKey } from '@/contexts/DealershipScopeContext';
 
+export type PendingCashDirection = 'receber' | 'pagar';
+
 export type PendingCashCategory =
   | 'financiamento'
   | 'cartao'
@@ -12,7 +14,34 @@ export type PendingCashCategory =
   | 'revendedor'
   | 'retorno_banco'
   | 'bonus_fabrica'
-  | 'outros';
+  | 'outros'
+  | 'fornecedor_fabrica'
+  | 'imposto_guia'
+  | 'comissao_folha'
+  | 'aluguel_fixo'
+  | 'emprestimo_parcela'
+  | 'outros_debitos';
+
+export const DEBIT_CATEGORIES: PendingCashCategory[] = [
+  'fornecedor_fabrica',
+  'imposto_guia',
+  'comissao_folha',
+  'aluguel_fixo',
+  'emprestimo_parcela',
+  'outros_debitos',
+];
+
+export const RECEIVABLE_CATEGORIES: PendingCashCategory[] = [
+  'entrada_pendente',
+  'revendedor',
+  'boleto',
+  'financiamento',
+  'cartao',
+  'consorcio',
+  'retorno_banco',
+  'bonus_fabrica',
+  'outros',
+];
 
 export type PendingCashStatus = 'pendente' | 'parcial' | 'recebido';
 
@@ -27,14 +56,15 @@ export interface SaleReceivableOverride {
 
 export interface ManualPendingCashEntry {
   id: string;
-  title: string; // Cliente / Descrição
+  direction?: PendingCashDirection; // padrão: 'receber'
+  title: string; // Cliente / Credor / Descrição
   category: PendingCashCategory;
   storeKey: string;
   storeName: string;
-  origin: string; // Banco, operadora, revendedor, cliente...
+  origin: string; // Banco, fornecedor, operadora, revendedor, cliente...
   chassisOrRef?: string;
   totalAmount: number;
-  receivedAmount: number;
+  receivedAmount: number; // ou valor já pago quando direction === 'pagar'
   status: PendingCashStatus;
   saleDate: string; // YYYY-MM-DD
   expectedDate?: string; // YYYY-MM-DD
@@ -51,10 +81,20 @@ export interface PendingCashStoreState {
   manualEntries: ManualPendingCashEntry[];
 }
 
+export interface SaleReceiptAuditInfo {
+  receiptCount: number;
+  provenTotal: number;
+  missingTotal: number;
+  missingPix: number;
+  overallStatus: 'justified' | 'partial' | 'missing' | 'unscanned';
+}
+
 export interface UnifiedPendingCashItem {
   id: string;
+  direction: PendingCashDirection;
   source: 'sale' | 'manual';
   saleId?: string;
+  receiptAudit?: SaleReceiptAuditInfo;
   title: string; // Cliente ou título
   subtitle: string; // Modelo / chassi ou referência
   category: PendingCashCategory;
@@ -89,6 +129,12 @@ export const CATEGORY_LABELS: Record<PendingCashCategory, string> = {
   retorno_banco: 'Retorno / Plus Banco',
   bonus_fabrica: 'Bônus / Garantia',
   outros: 'Outros a Receber',
+  fornecedor_fabrica: 'Fornecedor / Fábrica',
+  imposto_guia: 'Impostos / Guias / DAS',
+  comissao_folha: 'Comissões / Folha',
+  aluguel_fixo: 'Aluguel / Contas Fixas',
+  emprestimo_parcela: 'Empréstimo / Financiamento',
+  outros_debitos: 'Outros Débitos',
 };
 
 export function createEmptyPendingCashState(): PendingCashStoreState {
@@ -246,10 +292,12 @@ export function buildUnifiedPendingCashItems(
   sales: ConsolidatedSaleItem[],
   state: PendingCashStoreState,
   activeScopeKey: string,
-  searchQuery: string
+  searchQuery: string,
+  receiptAuditBySaleId: Record<string, SaleReceiptAuditInfo> = {}
 ): UnifiedPendingCashItem[] {
   const todayIso = toIsoDate(new Date());
   const items: UnifiedPendingCashItem[] = [];
+  const seenIds = new Set<string>();
 
   // 1. Recebíveis automáticos derivados das vendas filtradas (Financiamento, Cartão, Consórcio, Boleto)
   sales.forEach((sale) => {
@@ -260,6 +308,21 @@ export function buildUnifiedPendingCashItems(
     const saleIso = toIsoDate(new Date(sale.date));
     const saleDisplay = sale.dateStr || formatIsoToBR(saleIso);
     const subtitle = [sale.modelo, sale.chassi ? `Chassi ${sale.chassi}` : ''].filter(Boolean).join(' • ');
+
+    const receiptAudit = receiptAuditBySaleId[sale.id];
+    const pixCashAmount = (Number(sale.pix) || 0) + (Number(sale.dinheiro) || 0);
+    const nonPixTotal =
+      (Number(sale.financiamento) || 0) +
+      (Number(sale.carta_credito) || 0) +
+      (Number(sale.cartao) || 0) +
+      (Number(sale.boleto) || 0);
+    // Se houver valor em PIX/Dinheiro (ou venda sem forma detalhada) sem comprovante real validado, mapeia o que falta comprovar/pagar
+    const unverifiedPixOrSaldo =
+      receiptAudit && pixCashAmount > 0.01
+        ? Math.min(pixCashAmount, Math.max(0, receiptAudit.missingPix))
+        : !receiptAudit && nonPixTotal <= 0.01 && (Number(sale.valor) || 0) > 0.01
+          ? Number(sale.valor) || 0
+          : 0;
 
     const components: Array<{
       keySuffix: string;
@@ -291,11 +354,19 @@ export function buildUnifiedPendingCashItems(
         amount: Number(sale.boleto) || 0,
         origin: 'BOLETO / PRAZO',
       },
+      {
+        keySuffix: 'pix_sem_comp',
+        category: 'entrada_pendente',
+        amount: unverifiedPixOrSaldo,
+        origin: receiptAudit && receiptAudit.receiptCount > 0 ? 'PIX / Saldo Parcial (Sem Comprovante)' : 'PIX / Dinheiro Sem Comprovante',
+      },
     ];
 
     components.forEach((comp) => {
       if (comp.amount <= 0.01) return;
       const itemId = `sale:${sale.id}:${comp.keySuffix}`;
+      if (seenIds.has(itemId)) return;
+      seenIds.add(itemId);
       const ov = state.saleOverrides[itemId];
       const { status, receivedAmount, remainingAmount } = computeStatusAndRemaining(
         comp.amount,
@@ -308,8 +379,10 @@ export function buildUnifiedPendingCashItems(
 
       items.push({
         id: itemId,
+        direction: 'receber',
         source: 'sale',
         saleId: sale.id,
+        receiptAudit,
         title: sale.cliente?.trim() || 'Cliente Não Informado',
         subtitle: subtitle || 'Venda registrada',
         category: comp.category,
@@ -354,13 +427,17 @@ export function buildUnifiedPendingCashItems(
       status !== 'recebido' && entry.expectedDate && entry.expectedDate < todayIso
     );
 
+    const resolvedDirection: PendingCashDirection =
+      entry.direction === 'pagar' || DEBIT_CATEGORIES.includes(entry.category) ? 'pagar' : 'receber';
+
     items.push({
       id: entry.id,
+      direction: resolvedDirection,
       source: 'manual',
       title: entry.title,
-      subtitle: entry.chassisOrRef?.trim() || 'Lançamento manual no Cockpit',
+      subtitle: entry.chassisOrRef?.trim() || (resolvedDirection === 'pagar' ? 'Débito / Conta a Pagar' : 'Lançamento manual no Cockpit'),
       category: entry.category,
-      categoryLabel: CATEGORY_LABELS[entry.category] || 'Outros a Receber',
+      categoryLabel: CATEGORY_LABELS[entry.category] || (resolvedDirection === 'pagar' ? 'Outros Débitos' : 'Outros a Receber'),
       storeKey: entry.storeKey,
       storeName: entry.storeName,
       origin: entry.origin || 'Avulso',

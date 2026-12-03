@@ -104,19 +104,29 @@ export function isElectricVehicle(v?: {
   if (!v) return false;
   const fuel = (v.fuel_type || '').toLowerCase();
   if (fuel === 'eletrico' || fuel === 'elétrico' || fuel === 'electric') return true;
-  const model = (v.model || '').toLowerCase();
+  const modelAndBrand = `${v.brand || ''} ${v.model || ''}`.toLowerCase();
   if (
-    model.includes('elétric') ||
-    model.includes('eletric') ||
-    model.includes('scooter') ||
-    model.includes('she s') ||
-    model.includes('se1') ||
-    model.includes('se2') ||
-    model.includes('se3') ||
-    model.includes('pt1') ||
-    model.includes('pt2') ||
-    model.includes('pt3') ||
-    model.includes('pt4')
+    modelAndBrand.includes('elétric') ||
+    modelAndBrand.includes('eletric') ||
+    modelAndBrand.includes('scooter') ||
+    modelAndBrand.includes('autopropelid') ||
+    modelAndBrand.includes('she s') ||
+    modelAndBrand.includes('se1') ||
+    modelAndBrand.includes('se2') ||
+    modelAndBrand.includes('se3') ||
+    modelAndBrand.includes('pt1') ||
+    modelAndBrand.includes('pt2') ||
+    modelAndBrand.includes('pt3') ||
+    modelAndBrand.includes('pt4') ||
+    modelAndBrand.includes('ibike') ||
+    modelAndBrand.includes('foston') ||
+    modelAndBrand.includes('goat') ||
+    modelAndBrand.includes('quatro e') ||
+    modelAndBrand.includes('gt6x') ||
+    modelAndBrand.includes('x15') ||
+    modelAndBrand.includes('passion') ||
+    modelAndBrand.includes('triciclo') ||
+    modelAndBrand.includes('drift')
   ) {
     return true;
   }

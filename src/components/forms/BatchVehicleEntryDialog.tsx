@@ -26,6 +26,7 @@ import { Textarea } from '@/components/ui/textarea';
 import { Badge } from '@/components/ui/badge';
 import { Switch } from '@/components/ui/switch';
 import { setVehicleInBoxNotes } from '@/lib/vehicleBoxStatus';
+import { isElectricVehicle } from '@/lib/vehicleCatalog';
 import {
   Select,
   SelectContent,
@@ -83,12 +84,8 @@ export function BatchVehicleEntryDialog({ open, onOpenChange }: BatchVehicleEntr
     }
   }, [open]);
 
-  // Detecta se o modelo selecionado é elétrico
-  const isElectricModel =
-    model.toUpperCase().includes('ELÉTRIC') ||
-    model.toUpperCase().includes('ELETRIC') ||
-    model.toUpperCase().includes('SCOOTER') ||
-    model.toUpperCase().includes('SHE S');
+  // Detecta se o modelo/marca selecionado é elétrico ou autopropelido
+  const isElectricModel = isElectricVehicle({ brand, model });
 
   // Lista de chassis/números de moto parseada da caixa de texto
   const parsedChassisList = chassisListRaw

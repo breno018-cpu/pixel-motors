@@ -27,7 +27,11 @@ import {
   Eraser,
   LayoutGrid,
   Cloud,
+  Link2,
+  RefreshCw,
+  Inbox,
 } from 'lucide-react';
+import { supabase } from '@/integrations/supabase/client';
 import { PageHeader } from '@/components/layout/PageHeader';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
@@ -67,6 +71,7 @@ import {
   formatPhoneBr,
   formatTimeBrInput,
   generateCounterReceiptPdf,
+  buildNfeDocumentName,
   generateRandom4Digits,
   generateUniqueRandom4Triple,
   getUsedRandom4Codes,
@@ -269,7 +274,7 @@ export default function CounterReceipts() {
 
 function CounterReceiptsContent() {
   const { toast } = useToast();
-  const [activeTab, setActiveTab] = useState<'emitir' | 'modelos' | 'historico'>('emitir');
+  const [activeTab, setActiveTab] = useState<'emitir' | 'solicitacoes' | 'modelos' | 'historico'>('emitir');
   const docxUploadInputRef = useRef<HTMLInputElement | null>(null);
   const docxReplaceInputRef = useRef<HTMLInputElement | null>(null);
   const pdfUploadInputRef = useRef<HTMLInputElement | null>(null);
@@ -485,6 +490,9 @@ function CounterReceiptsContent() {
             if (Array.isArray(cloud.usedRandom4) && cloud.usedRandom4.length > 0) {
               registerUsedRandom4Codes(cloud.usedRandom4);
             }
+            if (cloud.exclusiveAccessToken && cloud.exclusiveAccessToken.length >= 8) {
+              setExclusiveAccessToken(cloud.exclusiveAccessToken);
+            }
             setPdfRevision((r) => r + 1);
             setDocxRevision((r) => r + 1);
           }
@@ -523,6 +531,8 @@ function CounterReceiptsContent() {
 
   const [customerName, setCustomerName] = useState('');
   const [customerDocument, setCustomerDocument] = useState('');
+  const [isLookingUpCnpj, setIsLookingUpCnpj] = useState(false);
+  const lastLookedUpCnpjRef = useRef<string>('');
   const [customerPhone, setCustomerPhone] = useState('');
   const [customerAddress, setCustomerAddress] = useState('');
   const [customerNeighborhood, setCustomerNeighborhood] = useState('');
@@ -556,6 +566,281 @@ function CounterReceiptsContent() {
 
   // Filtro do histórico
   const [historySearch, setHistorySearch] = useState('');
+
+  // Fila de pré-notas recebidas via link público (/solicitar-nota-balcao)
+  interface PublicCounterReceiptRequest {
+    id: string;
+    created_at: string;
+    status: 'pendente' | 'em_revisao' | 'emitida' | 'cancelada';
+    requester_name: string | null;
+    store_id: string | null;
+    store_name: string | null;
+    customer_name: string;
+    customer_document: string | null;
+    customer_phone: string | null;
+    customer_address: string | null;
+    customer_neighborhood: string | null;
+    customer_cep: string | null;
+    customer_city: string | null;
+    customer_uf: string | null;
+    product_code: string | null;
+    product_description: string;
+    product_color: string | null;
+    product_serial: string | null;
+    quantity: number;
+    unit_value: number;
+    payment_method: string | null;
+    notes: string | null;
+    emitted_receipt_number: string | null;
+  }
+  const [publicRequests, setPublicRequests] = useState<PublicCounterReceiptRequest[]>([]);
+  const [isLoadingRequests, setIsLoadingRequests] = useState(false);
+  const [activeRequestId, setActiveRequestId] = useState<string | null>(null);
+
+  const generateRandomAccessToken = () =>
+    `fatura-${Math.random().toString(36).slice(2, 8)}${Math.random().toString(36).slice(2, 6)}`;
+
+  const [exclusiveAccessToken, setExclusiveAccessToken] = useState<string>(() => {
+    try {
+      const saved = localStorage.getItem('dealflow_exclusive_faturamento_token_v1');
+      if (saved && saved.length >= 8) return saved;
+    } catch {
+      // ignore
+    }
+    const fresh = `fatura-${Math.random().toString(36).slice(2, 8)}${Math.random().toString(36).slice(2, 6)}`;
+    try {
+      localStorage.setItem('dealflow_exclusive_faturamento_token_v1', fresh);
+    } catch {
+      // ignore
+    }
+    return fresh;
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('dealflow_exclusive_faturamento_token_v1', exclusiveAccessToken);
+    } catch {
+      // ignore
+    }
+  }, [exclusiveAccessToken]);
+
+  const handleCopyExclusiveLink = () => {
+    const exclusiveUrl = `${window.location.origin}/faturamento/${exclusiveAccessToken}`;
+    navigator.clipboard?.writeText(exclusiveUrl).catch(() => {});
+    void pushCounterReceiptCloudBackup({
+      templates,
+      catalogItems,
+      sequence,
+      history,
+      usedRandom4: Array.from(getUsedRandom4Codes()),
+      exclusiveAccessToken,
+    });
+    toast({
+      title: 'Link exclusivo copiado!',
+      description: `${exclusiveUrl} — apenas quem tiver esta chave consegue preencher e enviar.`,
+    });
+  };
+
+  const handleRotateExclusiveToken = () => {
+    const nextToken = generateRandomAccessToken();
+    setExclusiveAccessToken(nextToken);
+    void pushCounterReceiptCloudBackup({
+      templates,
+      catalogItems,
+      sequence,
+      history,
+      usedRandom4: Array.from(getUsedRandom4Codes()),
+      exclusiveAccessToken: nextToken,
+    });
+    const exclusiveUrl = `${window.location.origin}/faturamento/${nextToken}`;
+    navigator.clipboard?.writeText(exclusiveUrl).catch(() => {});
+    toast({
+      title: 'Nova chave exclusiva gerada e copiada!',
+      description: 'O link anterior foi invalidado automaticamente.',
+    });
+  };
+
+  const fetchPublicRequests = async () => {
+    setIsLoadingRequests(true);
+    try {
+      const { data, error } = await (supabase as any)
+        .from('counter_receipt_requests')
+        .select('*')
+        .order('created_at', { ascending: false })
+        .limit(80);
+      if (!error && Array.isArray(data)) {
+        setPublicRequests(data as PublicCounterReceiptRequest[]);
+      }
+    } catch {
+      // ignora se a tabela ainda não foi criada
+    } finally {
+      setIsLoadingRequests(false);
+    }
+  };
+
+  useEffect(() => {
+    void fetchPublicRequests();
+  }, []);
+
+  const pendingRequestsCount = useMemo(
+    () => publicRequests.filter((r) => r.status === 'pendente' || r.status === 'em_revisao').length,
+    [publicRequests]
+  );
+
+  const handleLoadPublicRequest = async (req: PublicCounterReceiptRequest) => {
+    if (req.store_id) {
+      const matched = STORE_PRESETS.find((s) => s.id === req.store_id || s.name === req.store_name);
+      if (matched) handleSelectStore(matched.id);
+    }
+    setCustomerName(req.customer_name || '');
+    setCustomerDocument(req.customer_document || '');
+    setCustomerPhone(req.customer_phone || '');
+    setCustomerAddress(req.customer_address || '');
+    setCustomerNeighborhood(req.customer_neighborhood || '');
+    setCustomerCep(req.customer_cep || '');
+    setCustomerCity(req.customer_city || 'MONTES CLAROS');
+    setCustomerUf(req.customer_uf || 'MG');
+
+    setProductCode(req.product_code || '001');
+    setProductDescription(req.product_description || '');
+    setProductColor(req.product_color || '');
+    setProductSerial(req.product_serial || '');
+    setQuantity(Number(req.quantity) || 1);
+    setUnitValue(Number(req.unit_value) || 0);
+    setPaymentMethod(req.payment_method || 'À Vista - Dinheiro / PIX');
+    setNotes(req.notes || '');
+
+    setIssueDate(getTodayBr());
+    setIssueTime(getNowTimeBr());
+    const [nextR, nextOne, nextTwo] = generateUniqueRandom4Triple(history);
+    setRandom4R(nextR);
+    setRandom4One(nextOne);
+    setRandom4Two(nextTwo);
+
+    setActiveRequestId(req.id);
+    setActiveTab('emitir');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+
+    if (req.status === 'pendente') {
+      await (supabase as any)
+        .from('counter_receipt_requests')
+        .update({ status: 'em_revisao', reviewed_at: new Date().toISOString() })
+        .eq('id', req.id);
+      void fetchPublicRequests();
+    }
+
+        toast({
+          title: `Ficha de ${req.customer_name} carregada!`,
+          description: 'Revise os dados e finalize a emissão do documento.',
+        });
+  };
+
+  const handleDeletePublicRequest = async (id: string) => {
+    const { error } = await (supabase as any).from('counter_receipt_requests').delete().eq('id', id);
+    if (!error) {
+      setPublicRequests((prev) => prev.filter((r) => r.id !== id));
+      if (activeRequestId === id) setActiveRequestId(null);
+      toast({ title: 'Solicitação removida da fila' });
+    }
+  };
+
+  const markActiveRequestEmitted = async (receiptNumber: string) => {
+    if (!activeRequestId) return;
+    const reqId = activeRequestId;
+    setActiveRequestId(null);
+    try {
+      await (supabase as any)
+        .from('counter_receipt_requests')
+        .update({
+          status: 'emitida',
+          emitted_receipt_number: receiptNumber,
+          reviewed_at: new Date().toISOString(),
+        })
+        .eq('id', reqId);
+      void fetchPublicRequests();
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleCustomerDocumentChange = (raw: string) => {
+    const formatted = formatCpfCnpj(raw);
+    setCustomerDocument(formatted);
+
+    const digits = formatted.replace(/\D/g, '');
+    if (digits.length !== 14) {
+      if (digits.length < 14) lastLookedUpCnpjRef.current = '';
+      return;
+    }
+    if (digits === lastLookedUpCnpjRef.current) return;
+    lastLookedUpCnpjRef.current = digits;
+
+    setIsLookingUpCnpj(true);
+    fetch(`https://brasilapi.com.br/api/cnpj/v1/${digits}`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then(
+        (
+          data: {
+            razao_social?: string;
+            nome_fantasia?: string;
+            descricao_tipo_de_logradouro?: string;
+            logradouro?: string;
+            numero?: string;
+            complemento?: string;
+            bairro?: string;
+            cep?: string;
+            municipio?: string;
+            uf?: string;
+            ddd_telefone_1?: string;
+          } | null
+        ) => {
+          if (!data || !data.razao_social) {
+            toast({
+              title: 'CNPJ não encontrado',
+              description: 'Verifique os 14 dígitos ou preencha a Razão Social e o endereço manualmente.',
+              variant: 'destructive',
+            });
+            return;
+          }
+
+          const companyName = (data.razao_social || data.nome_fantasia || '').trim().toUpperCase();
+          if (companyName) setCustomerName(companyName);
+
+          const streetPrefix = (data.descricao_tipo_de_logradouro || '').trim();
+          const streetBody = (data.logradouro || '').trim();
+          const fullStreet = [streetPrefix, streetBody].filter(Boolean).join(' ').trim();
+          const numPart = (data.numero || '').trim();
+          const compPart = (data.complemento || '').trim();
+          const fullAddress = [fullStreet, numPart, compPart].filter(Boolean).join(', ').toUpperCase();
+          if (fullAddress) setCustomerAddress(fullAddress);
+
+          if (data.bairro) setCustomerNeighborhood(data.bairro.trim().toUpperCase());
+          if (data.municipio) setCustomerCity(data.municipio.trim().toUpperCase());
+          if (data.uf) setCustomerUf(data.uf.trim().toUpperCase().slice(0, 2));
+
+          const cepDigits = (data.cep || '').replace(/\D/g, '');
+          if (cepDigits.length === 8) {
+            setCustomerCep(`${cepDigits.slice(0, 5)}-${cepDigits.slice(5)}`);
+            lastLookedUpCepRef.current = cepDigits;
+          }
+
+          if (data.ddd_telefone_1 && !customerPhone.trim()) {
+            setCustomerPhone(formatPhoneBr(data.ddd_telefone_1));
+          }
+
+          toast({
+            title: 'CNPJ encontrado!',
+            description: `${companyName} • ${data.municipio || ''}/${data.uf || ''} preenchidos automaticamente.`,
+          });
+        }
+      )
+      .catch(() => {
+        // fallback silencioso se sem internet ou indisponibilidade da API
+      })
+      .finally(() => {
+        setIsLookingUpCnpj(false);
+      });
+  };
 
   const handleCustomerCepChange = (raw: string) => {
     const formatted = formatCep(raw);
@@ -625,6 +910,12 @@ function CounterReceiptsContent() {
     setIbptStatePct(item.ibptStatePct);
   };
 
+  const paddedCurrentCode = (productCode.trim() || '001').padStart(3, '0').slice(-3);
+  const matchingCatalogByCode = useMemo(
+    () => catalogItems.find((c) => c.code === paddedCurrentCode) || null,
+    [catalogItems, paddedCurrentCode]
+  );
+
   const handleSaveCurrentItemToCatalog = () => {
     const cleanDesc = productDescription.trim();
     if (!cleanDesc) {
@@ -638,10 +929,11 @@ function CounterReceiptsContent() {
     const paddedCode = (productCode.trim() || '001').padStart(3, '0').slice(-3);
     const nowIso = new Date().toISOString();
 
+    let createdId: string | null = null;
+    let nextCatalog: CounterReceiptCatalogItem[] = [];
     setCatalogItems((prev) => {
-      const existingIdx = prev.findIndex(
-        (c) => c.code === paddedCode || (selectedCatalogId && c.id === selectedCatalogId)
-      );
+      // Só atualiza se o CÓDIGO já existir; se for um código novo, cria um novo item sem sobrescrever outro
+      const existingIdx = prev.findIndex((c) => c.code === paddedCode);
       if (existingIdx >= 0) {
         const updatedItem: CounterReceiptCatalogItem = {
           ...prev[existingIdx],
@@ -653,11 +945,12 @@ function CounterReceiptsContent() {
           ibptStatePct: Math.max(0, Number(ibptStatePct) || 0),
           updatedAt: nowIso,
         };
-        setSelectedCatalogId(updatedItem.id);
-        return prev.map((c, idx) => (idx === existingIdx ? updatedItem : c));
+        createdId = updatedItem.id;
+        nextCatalog = prev.map((c, idx) => (idx === existingIdx ? updatedItem : c));
+        return nextCatalog;
       }
       const newItem: CounterReceiptCatalogItem = {
-        id: `cat-${Date.now()}`,
+        id: `cat-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         code: paddedCode,
         description: cleanDesc,
         color: productColor.trim(),
@@ -666,13 +959,24 @@ function CounterReceiptsContent() {
         ibptStatePct: Math.max(0, Number(ibptStatePct) || 0),
         updatedAt: nowIso,
       };
-      setSelectedCatalogId(newItem.id);
-      return [...prev, newItem];
+      createdId = newItem.id;
+      nextCatalog = [...prev, newItem];
+      return nextCatalog;
     });
 
+    if (createdId) setSelectedCatalogId(createdId);
     setProductCode(paddedCode);
+    void pushCounterReceiptCloudBackup({
+      templates,
+      catalogItems: nextCatalog,
+      sequence,
+      history,
+      usedRandom4: Array.from(getUsedRandom4Codes()),
+    });
     toast({
-      title: `Item ${paddedCode} salvo no cadastro!`,
+      title: matchingCatalogByCode
+        ? `Item ${paddedCode} atualizado no cadastro!`
+        : `Novo item ${paddedCode} salvo no cadastro!`,
       description: `${cleanDesc} — R$ ${formatBRL(unitValue)} disponível para seleção em 1 clique.`,
     });
   };
@@ -695,9 +999,70 @@ function CounterReceiptsContent() {
   };
 
   const handleDeleteCatalogItem = (id: string) => {
-    setCatalogItems((prev) => prev.filter((c) => c.id !== id));
+    let nextCatalog: CounterReceiptCatalogItem[] = [];
+    setCatalogItems((prev) => {
+      nextCatalog = prev.filter((c) => c.id !== id);
+      return nextCatalog;
+    });
     if (selectedCatalogId === id) setSelectedCatalogId('');
+    void pushCounterReceiptCloudBackup({
+      templates,
+      catalogItems: nextCatalog,
+      sequence,
+      history,
+      usedRandom4: Array.from(getUsedRandom4Codes()),
+    });
     toast({ title: 'Item removido do cadastro' });
+  };
+
+  const handleCloneHistoryToEdit = (item: CounterReceiptData) => {
+    const matchedStore = STORE_PRESETS.find(
+      (s) => s.cnpj === item.storeCnpj || s.name === item.storeName
+    );
+    if (matchedStore) {
+      setSelectedStoreId(matchedStore.id);
+    }
+    setStoreName(item.storeName || initialStore.name);
+    setStoreCnpj(item.storeCnpj || initialStore.cnpj);
+    setStoreAddress(item.storeAddress || initialStore.address);
+    setStoreCityUf(item.storeCityUf || initialStore.cityUf);
+    setStorePhone(item.storePhone || initialStore.phone);
+
+    setCustomerName(item.customerName || '');
+    setCustomerDocument(item.customerDocument || '');
+    setCustomerPhone(item.customerPhone || '');
+    setCustomerAddress(item.customerAddress || '');
+    setCustomerNeighborhood(item.customerNeighborhood || '');
+    setCustomerCep(item.customerCep || '');
+    setCustomerCity(item.customerCity || 'MONTES CLAROS');
+    setCustomerUf(item.customerUf || 'MG');
+
+    setProductCode(item.productCode || '001');
+    setProductDescription(item.productDescription || '');
+    setProductColor(item.productColor || '');
+    setProductSerial(item.productSerial || '');
+    setQuantity(Number(item.quantity) || 1);
+    setUnitValue(Number(item.unitValue) || 0);
+    setIbptFederalPct(Number(item.ibptFederalPct) || 0);
+    setIbptStatePct(Number(item.ibptStatePct) || 0);
+    setPaymentMethod(item.paymentMethod || 'À Vista - Dinheiro / PIX');
+    setNotes(item.notes || '');
+    setCustomFieldValues(item.customFields || {});
+
+    // Garante data/hora atuais e códigos novos para não repetir a nota anterior
+    setIssueDate(getTodayBr());
+    setIssueTime(getNowTimeBr());
+    const [nextR, nextOne, nextTwo] = generateUniqueRandom4Triple(history);
+    setRandom4R(nextR);
+    setRandom4One(nextOne);
+    setRandom4Two(nextTwo);
+
+    setActiveTab('emitir');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+    toast({
+      title: `Nota ${item.receiptNumber} carregada para edição`,
+      description: `Um novo número (#${String(sequence).padStart(6, '0')}) e novos códigos (${nextR}, ${nextOne}, ${nextTwo}) serão gerados ao emitir.`,
+    });
   };
 
   const activeTemplate = useMemo(
@@ -1105,24 +1470,35 @@ function CounterReceiptsContent() {
           verticalOffsetPt: activeTemplate.pdfVerticalOffsetPt ?? 0,
           productLineOffsetPt: activeTemplate.pdfProductLineOffsetPt ?? 0,
           recipientGrid: activeTemplate.pdfRecipientGrid,
+          documentTitle: buildNfeDocumentName(customerName),
         }
       );
-      const safeClient = customerName.replace(/[^a-zA-Z0-9]+/g, '_').slice(0, 28);
-      downloadPdfBlob(filledBlob, `Recibo_Balcao_${currentReceiptNumber}_${safeClient}.pdf`);
+      const nfeDocName = buildNfeDocumentName(customerName);
+      downloadPdfBlob(filledBlob, `${nfeDocName}.pdf`);
 
       const finalDoc: CounterReceiptData = {
         ...draftDataWithoutBody,
         renderedBody: `[Modelo PDF Direto: ${activeTemplate.pdfFileName || activeTemplate.name}]`,
       };
-      setHistory((prev) => [finalDoc, ...prev]);
-      setSequence((prev) => prev + 1);
+      const nextHistory = [finalDoc, ...history];
+      const nextSeq = sequence + 1;
+      setHistory(nextHistory);
+      setSequence(nextSeq);
       setIssueTime(getNowTimeBr());
       commitAndRollRandomCodes();
+      void pushCounterReceiptCloudBackup({
+        templates,
+        catalogItems,
+        sequence: nextSeq,
+        history: nextHistory,
+        usedRandom4: Array.from(getUsedRandom4Codes()),
+      });
 
       toast({
         title: `PDF ${finalDoc.receiptNumber} gerado`,
         description: 'Arquivo PDF original preenchido e baixado com 100% da formatação preservada.',
       });
+      void markActiveRequestEmitted(finalDoc.receiptNumber);
       return;
     }
 
@@ -1137,22 +1513,32 @@ function CounterReceiptsContent() {
         return;
       }
       const filledBlob = await fillDocxTemplate(buffer, variableMap);
-      const safeClient = customerName.replace(/[^a-zA-Z0-9]+/g, '_').slice(0, 28);
-      downloadDocxBlob(filledBlob, `Recibo_Balcao_${currentReceiptNumber}_${safeClient}.docx`);
+      const nfeDocName = buildNfeDocumentName(customerName);
+      downloadDocxBlob(filledBlob, `${nfeDocName}.docx`);
 
       const finalDoc: CounterReceiptData = {
         ...draftDataWithoutBody,
         renderedBody: `[Modelo Word: ${activeTemplate.docxFileName || activeTemplate.name}]`,
       };
-      setHistory((prev) => [finalDoc, ...prev]);
-      setSequence((prev) => prev + 1);
+      const nextHistory = [finalDoc, ...history];
+      const nextSeq = sequence + 1;
+      setHistory(nextHistory);
+      setSequence(nextSeq);
       setIssueTime(getNowTimeBr());
       commitAndRollRandomCodes();
+      void pushCounterReceiptCloudBackup({
+        templates,
+        catalogItems,
+        sequence: nextSeq,
+        history: nextHistory,
+        usedRandom4: Array.from(getUsedRandom4Codes()),
+      });
 
       toast({
         title: `Word ${finalDoc.receiptNumber} gerado`,
         description: 'Arquivo .docx preenchido baixado com a formatação original preservada.',
       });
+      void markActiveRequestEmitted(finalDoc.receiptNumber);
       return;
     }
 
@@ -1161,10 +1547,19 @@ function CounterReceiptsContent() {
       renderedBody: renderedPreview,
     };
 
+    const nextHistory = [finalDoc, ...history];
+    const nextSeq = sequence + 1;
     generateCounterReceiptPdf(finalDoc);
-    setHistory((prev) => [finalDoc, ...prev]);
-    setSequence((prev) => prev + 1);
+    setHistory(nextHistory);
+    setSequence(nextSeq);
     commitAndRollRandomCodes();
+    void pushCounterReceiptCloudBackup({
+      templates,
+      catalogItems,
+      sequence: nextSeq,
+      history: nextHistory,
+      usedRandom4: Array.from(getUsedRandom4Codes()),
+    });
 
     toast({
       title: `Recibo ${finalDoc.receiptNumber} gerado`,
@@ -1193,7 +1588,7 @@ function CounterReceiptsContent() {
       });
       return;
     }
-    printPdfBlob(emitPdfBlob);
+    printPdfBlob(emitPdfBlob, buildNfeDocumentName(customerName));
     // Registra a emissão impressa e avança automaticamente o sequencial de 9 dígitos (ex: 011 -> 012)
     if (isActivePdf && activeTemplate) {
       const printedDoc: CounterReceiptData = {
@@ -2055,6 +2450,16 @@ function CounterReceiptsContent() {
             <Button
               size="sm"
               variant="outline"
+              className="gap-1.5 border-emerald-500/40 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-500/10"
+              onClick={handleCopyExclusiveLink}
+              title="Copia o link exclusivo com chave secreta para envio de fichas de faturamento"
+            >
+              <Link2 className="w-4 h-4" />
+              Copiar Link Exclusivo
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
               disabled={isCloudSyncing}
               className="gap-1.5 border-blue-500/40 text-blue-700 dark:text-blue-400 hover:bg-blue-500/10"
               onClick={() => void handleSyncToCloud(false)}
@@ -2089,10 +2494,19 @@ function CounterReceiptsContent() {
       />
 
       <Tabs value={activeTab} onValueChange={(v) => setActiveTab(v as typeof activeTab)} className="space-y-4">
-        <TabsList className="grid w-full max-w-lg grid-cols-3">
+        <TabsList className="grid w-full max-w-2xl grid-cols-4">
           <TabsTrigger value="emitir" className="gap-1.5">
             <FileText className="w-4 h-4" />
             Emitir Recibo
+          </TabsTrigger>
+          <TabsTrigger value="solicitacoes" className="gap-1.5">
+            <Inbox className="w-4 h-4" />
+            Solicitações
+            {pendingRequestsCount > 0 && (
+              <Badge className="ml-1 h-4 px-1.5 text-[10px] bg-amber-500 text-white hover:bg-amber-500">
+                {pendingRequestsCount}
+              </Badge>
+            )}
           </TabsTrigger>
           <TabsTrigger value="modelos" className="gap-1.5">
             <Edit3 className="w-4 h-4" />
@@ -2239,11 +2653,16 @@ function CounterReceiptsContent() {
                       />
                     </div>
                     <div className="space-y-1.5">
-                      <Label className="text-xs">CPF / CNPJ</Label>
+                      <Label className="text-xs flex items-center justify-between">
+                        <span>CPF / CNPJ</span>
+                        {isLookingUpCnpj && (
+                          <span className="text-[10px] text-primary font-normal">Consultando CNPJ...</span>
+                        )}
+                      </Label>
                       <Input
                         value={customerDocument}
-                        onChange={(e) => setCustomerDocument(formatCpfCnpj(e.target.value))}
-                        placeholder="000.000.000-00"
+                        onChange={(e) => handleCustomerDocumentChange(e.target.value)}
+                        placeholder="000.000.000-00 ou 00.000.000/0000-00"
                         maxLength={18}
                         className="font-mono"
                       />
@@ -2327,10 +2746,10 @@ function CounterReceiptsContent() {
                         size="sm"
                         className="h-7 px-2.5 text-[11px] gap-1 bg-emerald-600 hover:bg-emerald-700 text-white"
                         onClick={handleSaveCurrentItemToCatalog}
-                        title="Salvar ou atualizar este item no cadastro rápido"
+                        title="Salvar ou atualizar este item no cadastro rápido pelo código"
                       >
                         <CheckCircle2 className="w-3 h-3" />
-                        Salvar Item
+                        {matchingCatalogByCode ? `Atualizar (${paddedCurrentCode})` : `Salvar Novo (${paddedCurrentCode})`}
                       </Button>
                       <Button
                         type="button"
@@ -2345,23 +2764,27 @@ function CounterReceiptsContent() {
                   </div>
 
                   {/* Seletor rápido de item cadastrado */}
-                  <div className="rounded-lg border bg-muted/25 p-2.5 space-y-2">
-                    <div className="flex flex-col sm:flex-row sm:items-center gap-2">
-                      <Label className="text-[11px] font-semibold text-muted-foreground whitespace-nowrap">
-                        Selecionar Item Cadastrado:
+                  <div className="rounded-xl border border-border/80 bg-muted/25 p-3 space-y-2">
+                    <div className="space-y-1.5">
+                      <Label className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground block">
+                        Selecionar Item Cadastrado ({catalogItems.length})
                       </Label>
                       <Select value={selectedCatalogId} onValueChange={handleSelectCatalogItem}>
-                        <SelectTrigger className="h-8 text-xs bg-background flex-1">
-                          <SelectValue placeholder="Escolha um produto/moto salvo para preencher tudo automaticamente..." />
+                        <SelectTrigger className="h-9 w-full text-xs bg-background rounded-lg">
+                          <SelectValue placeholder="Escolha um item salvo para preencher código, descrição e valor..." />
                         </SelectTrigger>
-                        <SelectContent>
-                          {catalogItems.map((item) => (
-                            <SelectItem key={item.id} value={item.id} className="text-xs">
-                              <span className="font-mono font-bold mr-1.5">[{item.code}]</span>
-                              {item.description}
-                              {item.color ? ` (${item.color})` : ''} — R$ {formatBRL(item.unitValue)}
-                            </SelectItem>
-                          ))}
+                        <SelectContent className="max-h-64">
+                          {catalogItems.length === 0 ? (
+                            <div className="px-3 py-2 text-xs text-muted-foreground">
+                              Nenhum item salvo ainda.
+                            </div>
+                          ) : (
+                            catalogItems.map((item) => (
+                              <SelectItem key={item.id} value={item.id} className="text-xs">
+                                {`[${item.code}] ${item.description}${item.color ? ` (${item.color})` : ''} — R$ ${formatBRL(item.unitValue)}`}
+                              </SelectItem>
+                            ))
+                          )}
                         </SelectContent>
                       </Select>
                     </div>
@@ -2970,7 +3393,7 @@ function CounterReceiptsContent() {
                               </div>
                               <div className="space-y-1">
                                 <Label className="text-xs">
-                                  Linha tracejada produto ({(editingTemplate.pdfProductLineOffsetPt ?? 0) >= 0 ? '+' : ''}
+                                  Distância linha tracejada após descrição ({(editingTemplate.pdfProductLineOffsetPt ?? 0) >= 0 ? '+' : ''}
                                   {editingTemplate.pdfProductLineOffsetPt ?? 0} pt)
                                 </Label>
                                 <div className="flex items-center gap-1.5">
@@ -3849,6 +4272,29 @@ function CounterReceiptsContent() {
                                               {selectedOverlay.maskBackground ? 'Cobrindo fundo' : 'Cobrir texto original'}
                                             </Button>
                                           </div>
+                                          {/\{\{\s*(cliente_cpf|cpf|cliente_documento)\s*\}\}/i.test(selectedOverlay.text || '') && (
+                                            <div className="rounded-md bg-background/80 border border-primary/30 px-2.5 py-1.5 text-[10px] text-muted-foreground space-y-1">
+                                              <div className="font-semibold text-foreground">
+                                                Espaço marcado para CPF / CNPJ ({Number((selectedOverlay.widthPct * 100).toFixed(1))}%)
+                                              </div>
+                                              <p>
+                                                Arraste a alça direita da caixa azul no PDF ou ajuste <strong>Larg. (%)</strong> acima para delimitar o espaço. O texto fica centralizado automaticamente e reduz a fonte se for CNPJ.
+                                              </p>
+                                              {selectedOverlay.align !== 'center' && (
+                                                <Button
+                                                  type="button"
+                                                  size="sm"
+                                                  variant="secondary"
+                                                  className="h-6 text-[10px] px-2"
+                                                  onClick={() =>
+                                                    handleUpdatePdfOverlay(selectedOverlay.id, { align: 'center' })
+                                                  }
+                                                >
+                                                  Centralizar CPF/CNPJ no Espaço
+                                                </Button>
+                                              )}
+                                            </div>
+                                          )}
                                           <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t">
                                             <span className="text-[11px] text-muted-foreground">Mover posição:</span>
                                             <div className="inline-flex items-center gap-1">
@@ -4385,6 +4831,16 @@ function CounterReceiptsContent() {
                             <div className="inline-flex items-center gap-1">
                               <Button
                                 size="sm"
+                                variant="secondary"
+                                className="h-7 gap-1 text-xs"
+                                onClick={() => handleCloneHistoryToEdit(item)}
+                                title="Carregar informações desta nota para editar e emitir com novo código"
+                              >
+                                <Edit3 className="w-3.5 h-3.5" />
+                                Editar (Novo Cód.)
+                              </Button>
+                              <Button
+                                size="sm"
                                 variant="outline"
                                 className="h-7 gap-1 text-xs"
                                 onClick={() => generateCounterReceiptPdf(item)}
@@ -4401,6 +4857,152 @@ function CounterReceiptsContent() {
                                     prev.filter((r) => r.receiptNumber !== item.receiptNumber)
                                   )
                                 }
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </Button>
+                            </div>
+                          </TableCell>
+                        </TableRow>
+                      ))}
+                    </TableBody>
+                  </Table>
+                </div>
+              )}
+            </CardContent>
+          </Card>
+        </TabsContent>
+
+        <TabsContent value="solicitacoes" className="space-y-4">
+          <Card>
+            <CardHeader>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <CardTitle className="text-base flex items-center gap-2">
+                    <Inbox className="w-4 h-4 text-primary" />
+                    Fichas de Faturamento Recebidas
+                  </CardTitle>
+                  <CardDescription>
+                    Dados enviados pelo link exclusivo (<span className="font-mono text-xs">/faturamento/{exclusiveAccessToken}</span>). Confira e finalize a emissão.
+                  </CardDescription>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="gap-1.5 text-xs"
+                    onClick={handleCopyExclusiveLink}
+                  >
+                    <Link2 className="w-3.5 h-3.5" />
+                    Copiar Link Exclusivo
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="gap-1.5 text-xs text-amber-700 dark:text-amber-400 border-amber-500/40"
+                    onClick={handleRotateExclusiveToken}
+                    title="Gera uma nova chave exclusiva e invalida o link anterior"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    Renovar Chave
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="gap-1.5 text-xs"
+                    disabled={isLoadingRequests}
+                    onClick={() => void fetchPublicRequests()}
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${isLoadingRequests ? 'animate-spin' : ''}`} />
+                    Atualizar
+                  </Button>
+                </div>
+              </div>
+            </CardHeader>
+            <CardContent>
+              {publicRequests.length === 0 ? (
+                <div className="text-center py-10 text-sm text-muted-foreground space-y-2">
+                  <p>Nenhuma ficha recebida pelo link exclusivo ainda.</p>
+                  <p className="text-xs">
+                    Compartilhe o link exclusivo gerado acima para que preencham e enviem para você conferir.
+                  </p>
+                </div>
+              ) : (
+                <div className="rounded-md border overflow-x-auto">
+                  <Table>
+                    <TableHeader>
+                      <TableRow>
+                        <TableHead>Data/Hora</TableHead>
+                        <TableHead>Solicitante</TableHead>
+                        <TableHead>Cliente / CPF-CNPJ</TableHead>
+                        <TableHead>Produto</TableHead>
+                        <TableHead className="text-right">Valor</TableHead>
+                        <TableHead>Status</TableHead>
+                        <TableHead className="text-right">Ações</TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {publicRequests.map((req) => (
+                        <TableRow key={req.id}>
+                          <TableCell className="text-xs font-mono whitespace-nowrap">
+                            {new Date(req.created_at).toLocaleString('pt-BR', {
+                              day: '2-digit',
+                              month: '2-digit',
+                              hour: '2-digit',
+                              minute: '2-digit',
+                            })}
+                          </TableCell>
+                          <TableCell className="text-xs font-medium">
+                            {req.requester_name || '—'}
+                            {req.store_name && (
+                              <div className="text-[10px] text-muted-foreground truncate max-w-[140px]">
+                                {req.store_name}
+                              </div>
+                            )}
+                          </TableCell>
+                          <TableCell>
+                            <div className="text-xs font-semibold">{req.customer_name}</div>
+                            <div className="text-[11px] font-mono text-muted-foreground">
+                              {req.customer_document || '—'}
+                            </div>
+                          </TableCell>
+                          <TableCell className="text-xs max-w-[220px] truncate">
+                            {req.product_description}
+                          </TableCell>
+                          <TableCell className="text-right text-xs font-semibold whitespace-nowrap">
+                            R$ {formatBRL((Number(req.unit_value) || 0) * (Number(req.quantity) || 1))}
+                          </TableCell>
+                          <TableCell>
+                            {req.status === 'emitida' ? (
+                              <Badge className="bg-emerald-600 text-white text-[10px]">
+                                Emitida {req.emitted_receipt_number ? `(${req.emitted_receipt_number})` : ''}
+                              </Badge>
+                            ) : req.status === 'em_revisao' ? (
+                              <Badge variant="secondary" className="text-[10px]">
+                                Em Revisão
+                              </Badge>
+                            ) : (
+                              <Badge className="bg-amber-500 text-white text-[10px]">Pendente</Badge>
+                            )}
+                          </TableCell>
+                          <TableCell className="text-right">
+                            <div className="inline-flex items-center gap-1">
+                              <Button
+                                size="sm"
+                                className="h-7 gap-1 text-xs"
+                                onClick={() => void handleLoadPublicRequest(req)}
+                              >
+                                <Edit3 className="w-3.5 h-3.5" />
+                                Conferir &amp; Emitir
+                              </Button>
+                              <Button
+                                size="icon"
+                                variant="ghost"
+                                className="h-7 w-7 text-destructive hover:text-destructive"
+                                onClick={() => void handleDeletePublicRequest(req.id)}
+                                title="Excluir solicitação"
                               >
                                 <Trash2 className="w-3.5 h-3.5" />
                               </Button>

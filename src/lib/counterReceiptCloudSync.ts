@@ -15,6 +15,7 @@ export interface CounterReceiptCloudState {
   sequence: number;
   history: any[];
   usedRandom4: string[];
+  exclusiveAccessToken?: string;
 }
 
 export async function pushCounterReceiptCloudBackup(payload: {
@@ -23,6 +24,7 @@ export async function pushCounterReceiptCloudBackup(payload: {
   sequence: number;
   history: any[];
   usedRandom4: string[];
+  exclusiveAccessToken?: string;
 }): Promise<{ ok: boolean; uploadedBlobs: number }> {
   let uploadedBlobs = 0;
 
@@ -79,6 +81,7 @@ export async function pushCounterReceiptCloudBackup(payload: {
       sequence: payload.sequence,
       history: payload.history.slice(0, 120),
       usedRandom4: payload.usedRandom4,
+      exclusiveAccessToken: payload.exclusiveAccessToken,
     };
 
     const jsonBlob = new Blob([JSON.stringify(stateDoc)], { type: 'application/json' });
@@ -152,4 +155,33 @@ export async function pullCounterReceiptCloudBackup(): Promise<CounterReceiptClo
   } catch {
     return null;
   }
+}
+
+export async function verifyExclusiveAccessToken(token?: string | null): Promise<boolean> {
+  const clean = (token || '').trim();
+  if (!clean || clean.length < 8) return false;
+
+  try {
+    const localToken = localStorage.getItem('dealflow_exclusive_faturamento_token_v1');
+    if (localToken && localToken === clean) return true;
+  } catch {
+    // ignore
+  }
+
+  try {
+    const { data: pub } = supabase.storage.from(CLOUD_BUCKET).getPublicUrl(CLOUD_STATE_PATH);
+    if (pub?.publicUrl) {
+      const res = await fetch(`${pub.publicUrl}?t=${Date.now()}`);
+      if (res.ok) {
+        const json = (await res.json()) as CounterReceiptCloudState;
+        if (json?.exclusiveAccessToken && json.exclusiveAccessToken === clean) {
+          return true;
+        }
+      }
+    }
+  } catch {
+    // fallback via authenticated download if needed
+  }
+
+  return false;
 }

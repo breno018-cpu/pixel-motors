@@ -16,6 +16,7 @@ import CatalogControl from "./pages/CatalogControl";
 import Organization from "./pages/Organization";
 import Contracts from "./pages/Contracts";
 import CounterReceipts from "./pages/CounterReceipts";
+import CounterReceiptPublicRequest from "./pages/CounterReceiptPublicRequest";
 import Sales from "./pages/Sales";
 import ExternalSales from "./pages/ExternalSales";
 import Consignments from "./pages/Consignments";
@@ -64,6 +65,8 @@ const App = () => {
                 >
                   <Routes>
               <Route path="/auth" element={<Auth />} />
+              <Route path="/faturamento/:token" element={<CounterReceiptPublicRequest />} />
+              <Route path="/faturamento" element={<CounterReceiptPublicRequest />} />
               <Route path="/dashboard" element={<Navigate to="/" replace />} />
               <Route
                 path="/"

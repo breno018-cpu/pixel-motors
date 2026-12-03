@@ -817,10 +817,10 @@ function OwnerDashboardContent() {
               className="rounded-xl text-xs font-semibold gap-1.5 py-2.5 px-3 data-[state=active]:bg-background data-[state=active]:text-amber-700 dark:data-[state=active]:text-amber-400 data-[state=active]:shadow-sm border border-transparent data-[state=active]:border-amber-500/35 transition-all"
             >
               <Clock className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
-              <span className="truncate">Fora do Caixa</span>
-              {pendingCash.summary.pendingCount > 0 && (
+              <span className="truncate">Fora do Caixa &amp; Débitos</span>
+              {(pendingCash.summary.pendingCount + pendingCash.summary.debtPendingCount) > 0 && (
                 <Badge className="ml-0.5 h-4 px-1.5 text-[10px] font-mono font-bold bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30 hover:bg-amber-500/20">
-                  {pendingCash.summary.pendingCount}
+                  {pendingCash.summary.pendingCount + pendingCash.summary.debtPendingCount}
                 </Badge>
               )}
             </TabsTrigger>
@@ -1591,6 +1591,7 @@ function OwnerDashboardContent() {
           <PendingCashInPanel
             items={pendingCash.items}
             summary={pendingCash.summary}
+            sales={filteredSales}
             stores={stores}
             activeScopeKey={activeScopeKey}
             isSyncing={pendingCash.isSyncing}

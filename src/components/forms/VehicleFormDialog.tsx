@@ -33,6 +33,7 @@ import { useVehicles } from '@/hooks/useVehicles';
 import { useAuth } from '@/contexts/AuthContext';
 import { useToast } from '@/hooks/use-toast';
 import { useConfirm } from '@/contexts/ConfirmationContext';
+import { isElectricVehicle } from '@/lib/vehicleCatalog';
 import { setVehicleInBoxNotes } from '@/lib/vehicleBoxStatus';
 import { STANDARD_COLORS, formatPlate } from '@/lib/vehicleCatalog';
 import { maskCurrency, parseCurrency } from '@/lib/masks';
@@ -94,6 +95,17 @@ export function VehicleFormDialog({ open, onOpenChange, initialChassis }: Vehicl
   const [showAdvanced, setShowAdvanced] = useState<boolean>(false);
   const lastDecodedVinRef = useRef<string>('');
   const chassisDebounceRef = useRef<NodeJS.Timeout | null>(null);
+
+  useEffect(() => {
+    if (!isElectric && isElectricVehicle({ brand, model })) {
+      setIsElectric(true);
+      setPatternLocked(false);
+      setChassisRecognized(null);
+      setFuelType('eletrico');
+      setTransmission('direta');
+      if (!engineCc || engineCc === '0' || engineCc === '125') setEngineCc('2000');
+    }
+  }, [brand, model, isElectric, engineCc]);
 
   useEffect(() => {
     return () => {

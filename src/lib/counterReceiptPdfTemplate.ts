@@ -660,13 +660,15 @@ export function buildAutoPlaceholderPdfOverlays(blocks: PdfTextBlock[]): PdfOver
 
     const trimmed = b.text.trim();
     const isCepOnly = /^(\{\{\s*(cep|cliente_cep)\s*\}\}|\{\s*cep\s*\})$/i.test(trimmed);
+    const isCpfOrCnpjToken = /\{\{\s*(cliente_cpf|cpf|cliente_documento)\s*\}\}/i.test(trimmed);
     const isCenteredShortToken = /^(\{\{\s*(codigo|q|quantidade|r|1|2)\s*\}\}|\{\s*uf\s*\})$/i.test(trimmed);
     const hasRandomToken = /\{\{\s*(r|1|2)\s*\}\}/i.test(trimmed);
     const hasNumeroToken = /\{\{\s*numero\s*\}\}/i.test(trimmed);
 
     let xPct = b.xPct;
     let widthPct = isCenteredShortToken || hasRandomToken ? b.origWidthPct : b.availableWidthPct;
-    let align: 'left' | 'center' | 'right' = isCenteredShortToken || hasRandomToken ? 'center' : b.align;
+    let align: 'left' | 'center' | 'right' =
+      isCenteredShortToken || hasRandomToken || isCpfOrCnpjToken ? 'center' : b.align;
 
     // Se houver um bloco "Série ..." abaixo do {{numero}}, centraliza exatamente no eixo da Série;
     // caso contrário, centraliza no próprio centro do bloco original.
@@ -1202,10 +1204,11 @@ function shiftHorizontalLineInStream(
   refBaselineY: number,
   pageW: number,
   deltaPt: number,
-  initialCtm: Matrix6 = [1, 0, 0, 1, 0, 0]
+  initialCtm: Matrix6 = [1, 0, 0, 1, 0, 0],
+  targetPageY?: number
 ): { modified: boolean; output: string; doCtms: Map<string, Matrix6> } {
   const doCtms = new Map<string, Matrix6>();
-  if (!deltaPt) return { modified: false, output: streamText, doCtms };
+  if (!deltaPt && typeof targetPageY !== 'number') return { modified: false, output: streamText, doCtms };
 
   const tokens = tokenizePdfContentStream(streamText);
   const ctmStack: Matrix6[] = [];
@@ -1404,6 +1407,13 @@ function shiftHorizontalLineInStream(
   // Mais próxima abaixo de refBaselineY = maior pageY
   pool.sort((a, b) => b.pageY - a.pageY);
   const targetCluster = pool[0];
+  const effectiveDeltaPt =
+    typeof targetPageY === 'number' && Number.isFinite(targetPageY)
+      ? targetPageY - targetCluster.pageY
+      : deltaPt;
+  if (Math.abs(effectiveDeltaPt) < 0.25) {
+    return { modified: false, output: streamText, doCtms };
+  }
 
   // Deduplica tokens por posição start para não substituir o mesmo token duas vezes
   const tokenMap = new Map<number, { start: number; end: number; origVal: number; scaleY: number }>();
@@ -1419,7 +1429,7 @@ function shiftHorizontalLineInStream(
   let out = '';
   let lastIdx = 0;
   for (const r of reps) {
-    const nextVal = r.origVal + deltaPt / (r.scaleY || 1);
+    const nextVal = r.origVal + effectiveDeltaPt / (r.scaleY || 1);
     const formatted = Number(nextVal.toFixed(3)).toString();
     out += streamText.slice(lastIdx, r.start) + formatted;
     lastIdx = r.end;
@@ -1433,9 +1443,10 @@ function shiftProductRowLineOnPage(
   page: ReturnType<PDFDocument['getPages']>[number],
   refBaselineY: number,
   pageW: number,
-  deltaPt: number
+  deltaPt: number,
+  targetPageY?: number
 ): void {
-  if (!deltaPt) return;
+  if (!deltaPt && typeof targetPageY !== 'number') return;
   try {
     const contentsObj = page.node.lookup(PDFName.of('Contents'));
     if (!contentsObj) return;
@@ -1455,7 +1466,7 @@ function shiftProductRowLineOnPage(
       if (!(looked instanceof PDFRawStream)) return;
       const decodedBytes = decodePDFRawStream(looked).decode();
       const text = decoder.decode(decodedBytes);
-      const res = shiftHorizontalLineInStream(text, refBaselineY, pageW, deltaPt);
+      const res = shiftHorizontalLineInStream(text, refBaselineY, pageW, deltaPt, undefined, targetPageY);
       res.doCtms.forEach((m, name) => allDoCtms.set(name, m));
       if (res.modified) {
         movedAny = true;
@@ -1496,7 +1507,7 @@ function shiftProductRowLineOnPage(
             const doCtm = allDoCtms.get(nameStr) || ([1, 0, 0, 1, 0, 0] as Matrix6);
             const decodedBytes = decodePDFRawStream(xObj).decode();
             const text = decoder.decode(decodedBytes);
-            const res = shiftHorizontalLineInStream(text, refBaselineY, pageW, deltaPt, doCtm);
+            const res = shiftHorizontalLineInStream(text, refBaselineY, pageW, deltaPt, doCtm, targetPageY);
             if (res.modified) {
               const newStream = pdfDoc.context.flateStream(encodeLatin1(res.output), xObj.dict);
               const newRef = pdfDoc.context.register(newStream);
@@ -3068,6 +3079,7 @@ export async function fillPdfTemplate(
     verticalOffsetPt?: number;
     productLineOffsetPt?: number;
     recipientGrid?: PdfRecipientGridOverride;
+    documentTitle?: string;
   }
 ): Promise<Blob> {
   const pdfDoc = await PDFDocument.load(buffer.slice(0), { ignoreEncryption: true });
@@ -3223,26 +3235,51 @@ export async function fillPdfTemplate(
       matched.forEach((id) => hiddenOverlayIds.add(id));
     }
 
-    // Move fisicamente a linha horizontal (tracejada) abaixo da descrição do produto no stream do PDF
+    // Move dinamicamente a linha tracejada abaixo da descrição do produto mantendo altura fixa após o fim do texto
     const productLineOffsetPt = Number.isFinite(options?.productLineOffsetPt)
       ? (options?.productLineOffsetPt as number)
       : 0;
-    if (productLineOffsetPt !== 0) {
-      const descOverlay = overlays.find((o) =>
-        /\{\{\s*(descricao_produto|produto_descricao|codigo)\s*\}\}/i.test(o.text || '')
-      );
-      if (descOverlay) {
-        const pIdx = Math.max(0, Math.min(pages.length - 1, (descOverlay.page || 1) - 1));
-        const targetPage = pages[pIdx];
-        if (targetPage) {
-          const cb = targetPage.getCropBox();
-          const cbY = cb.y || 0;
-          const pW = cb.width || targetPage.getSize().width;
-          const pH = cb.height || targetPage.getSize().height;
-          const descFontSize = Math.max(6, Math.min(36, descOverlay.fontSize || 10));
-          const refBaselineY = cbY + (pH - (descOverlay.origYPct ?? descOverlay.yPct) * pH) - descFontSize * 0.84;
-          shiftProductRowLineOnPage(pdfDoc, targetPage, refBaselineY, pW, productLineOffsetPt);
-        }
+    const descOverlay =
+      overlays.find((o) => /\{\{\s*(descricao_produto|produto_descricao)\s*\}\}/i.test(o.text || '')) ||
+      overlays.find((o) => /\{\{\s*codigo\s*\}\}/i.test(o.text || ''));
+    if (descOverlay) {
+      const pIdx = Math.max(0, Math.min(pages.length - 1, (descOverlay.page || 1) - 1));
+      const targetPage = pages[pIdx];
+      if (targetPage) {
+        const cb = targetPage.getCropBox();
+        const cbY = cb.y || 0;
+        const pW = cb.width || targetPage.getSize().width;
+        const pH = cb.height || targetPage.getSize().height;
+        const descFontSize = Math.max(6, Math.min(36, descOverlay.fontSize || 10));
+        const refBaselineY = cbY + (pH - (descOverlay.origYPct ?? descOverlay.yPct) * pH) - descFontSize * 0.84;
+
+        let descResolved = sanitizeForWinAnsi(resolvePdfOverlayText(descOverlay.text, values));
+        if (descOverlay.textTransform === 'uppercase') descResolved = descResolved.toUpperCase();
+        else if (descOverlay.textTransform === 'lowercase') descResolved = descResolved.toLowerCase();
+
+        const descFamily: PdfFontFamily = descOverlay.fontFamily || globalFontOverride || 'serif';
+        const descIsBold =
+          descOverlay.bold !== undefined
+            ? Boolean(descOverlay.bold)
+            : globalWeightOverride === 'bold';
+        const descFont = descIsBold ? fonts[descFamily].bold : fonts[descFamily].regular;
+        const descBoxW = Math.max(16, descOverlay.widthPct * pW);
+        const descLineHeightMul =
+          Number.isFinite(descOverlay.lineHeight) && (descOverlay.lineHeight as number) > 0.5
+            ? (descOverlay.lineHeight as number)
+            : 1.18;
+        const descLineHeight = descFontSize * descLineHeightMul;
+        const descLines = descResolved.trim()
+          ? wrapTextToWidth(descResolved, descFont, descFontSize, Math.max(12, descBoxW - 2))
+          : [];
+
+        const descStartBaselineY = cbY + (pH - descOverlay.yPct * pH) - descFontSize * 0.84 + verticalOffsetPt;
+        const lineCount = Math.max(1, Math.min(descLines.length || 1, 6));
+        const descLastBaselineY = descStartBaselineY - (lineCount - 1) * descLineHeight;
+        // Mantém 6pt fixos abaixo do fim da descrição (+ ajuste fino manual do usuário)
+        const targetLineY = descLastBaselineY - 6 + productLineOffsetPt;
+
+        shiftProductRowLineOnPage(pdfDoc, targetPage, refBaselineY, pW, productLineOffsetPt, targetLineY);
       }
     }
 
@@ -3314,14 +3351,21 @@ export async function fillPdfTemplate(
         const matchedCell =
           sameRowCells.find((c) => origProbeX >= c.orig.origX0 && origProbeX <= c.orig.origX1) ||
           sameRowCells.find((c) => origRefX >= c.orig.origX0 - 1.5 && origRefX <= c.orig.origX1 + 1.5);
+        const isCpfField = /\{\{\s*(cliente_cpf|cpf|cliente_documento)\s*\}\}/i.test(ov.text || '');
+        const effectiveAlign = ov.align || (isCpfField ? 'center' : 'left');
         if (matchedCell) {
           const deltaX = matchedCell.x0 - matchedCell.orig.origX0;
           const deltaBottomY = matchedCell.y0 - matchedCell.orig.origY0;
-          boxX = Math.max(matchedCell.x0 + 1.5, boxX + deltaX);
           boxTopFromBottom += deltaBottomY;
           boxBottomY = boxTopFromBottom - boxH;
-          const availW = Math.max(12, matchedCell.x1 - boxX - 1.5);
-          boxW = availW;
+          if (effectiveAlign === 'center') {
+            // Centraliza dentro de toda a célula delimitada (ex.: CNPJ / CPF)
+            boxX = matchedCell.x0 + 1.5;
+            boxW = Math.max(12, matchedCell.x1 - matchedCell.x0 - 3);
+          } else {
+            boxX = Math.max(matchedCell.x0 + 1.5, boxX + deltaX);
+            boxW = Math.max(12, matchedCell.x1 - boxX - 1.5);
+          }
         }
       }
 
@@ -3373,7 +3417,8 @@ export async function fillPdfTemplate(
         ? Math.max(80, cropX + pageW * 0.792 - boxX - 4)
         : boxW - 2;
       const maxLineW = Math.max(12, isCanhotoLeftLine ? canhotoMaxW : boxW - 2);
-      const effectiveFontSize = fontSize;
+      const isCpfOrDocField = /\{\{\s*(cliente_cpf|cpf|cliente_documento)\s*\}\}/i.test(ov.text || '');
+      const resolvedAlign = ov.align || (isCpfOrDocField ? 'center' : 'left');
       const letterSpacing = Number.isFinite(ov.letterSpacingPt) ? (ov.letterSpacingPt as number) : 0;
       const lineHeightMul = Number.isFinite(ov.lineHeight) && (ov.lineHeight as number) > 0.5 ? (ov.lineHeight as number) : 1.18;
       const isWrappingField =
@@ -3383,6 +3428,22 @@ export async function fillPdfTemplate(
         /\{\{\s*(descricao_produto|produto_descricao|observacoes|ibpt|ibpt_simples)\s*\}\}/i.test(ov.text || '');
       const isSingleLineBox = !isWrappingField && !resolved.includes('\n') && boxH < fontSize * 1.9;
 
+      let effectiveFontSize = fontSize;
+      const measureAtSize = (txt: string, sz: number): number => {
+        const baseW = font.widthOfTextAtSize(txt, sz);
+        if (!letterSpacing || txt.length <= 1) return baseW;
+        return baseW + letterSpacing * (txt.length - 1);
+      };
+
+      // Se for linha única (ex.: CPF/CNPJ) e ultrapassar o espaço marcado, reduz suavemente a fonte para caber centralizado
+      if (isSingleLineBox && (resolvedAlign === 'center' || isCpfOrDocField)) {
+        const availLineW = Math.max(12, boxW - 2);
+        const curW = measureAtSize(resolved, effectiveFontSize);
+        if (curW > availLineW && curW > 0) {
+          effectiveFontSize = Math.max(5.5, Number(((effectiveFontSize * availLineW) / curW).toFixed(2)));
+        }
+      }
+
       const lineHeight = mergedCanhoto?.customLineHeightPt || effectiveFontSize * lineHeightMul;
       const lines = isSingleLineBox
         ? [resolved]
@@ -3390,11 +3451,7 @@ export async function fillPdfTemplate(
       // Baseline exata: boxTopFromBottom = baselineY + 0.84 * fontSize => cursorY = baselineY (+ ajuste fino)
       let cursorY = boxTopFromBottom - fontSize * 0.84 + verticalOffsetPt;
 
-      const measureWithSpacing = (txt: string): number => {
-        const baseW = font.widthOfTextAtSize(txt, effectiveFontSize);
-        if (!letterSpacing || txt.length <= 1) return baseW;
-        return baseW + letterSpacing * (txt.length - 1);
-      };
+      const measureWithSpacing = (txt: string): number => measureAtSize(txt, effectiveFontSize);
 
       const maxLines = isCanhotoTag ? 4 : isCanhotoLeftLine ? 3 : isWrappingField ? 6 : lines.length;
       for (let li = 0; li < Math.min(lines.length, maxLines); li++) {
@@ -3402,9 +3459,9 @@ export async function fillPdfTemplate(
         if (!isWrappingField && cursorY < boxBottomY - effectiveFontSize * 0.5) break;
         const lineW = measureWithSpacing(line);
         let drawX = boxX + 0.5;
-        if (ov.align === 'center') {
+        if (resolvedAlign === 'center') {
           drawX = boxX + (boxW - lineW) / 2;
-        } else if (ov.align === 'right') {
+        } else if (resolvedAlign === 'right') {
           drawX = boxX + boxW - lineW - 0.5;
         }
 
@@ -3439,6 +3496,9 @@ export async function fillPdfTemplate(
     }
   }
 
+  if (options?.documentTitle) {
+    pdfDoc.setTitle(options.documentTitle);
+  }
   const savedBytes = await pdfDoc.save();
   const safeArray = new Uint8Array(savedBytes.byteLength);
   safeArray.set(savedBytes);
@@ -3456,7 +3516,11 @@ export function downloadPdfBlob(blob: Blob, filename: string): void {
   setTimeout(() => URL.revokeObjectURL(url), 5000);
 }
 
-export function printPdfBlob(blob: Blob): void {
+export function printPdfBlob(blob: Blob, documentTitle?: string): void {
+  const prevTitle = document.title;
+  if (documentTitle) {
+    document.title = documentTitle;
+  }
   const url = URL.createObjectURL(blob);
   const iframe = document.createElement('iframe');
   iframe.style.position = 'fixed';
@@ -3476,6 +3540,7 @@ export function printPdfBlob(blob: Blob): void {
       window.open(url, '_blank', 'noopener,noreferrer');
     }
     setTimeout(() => {
+      if (documentTitle) document.title = prevTitle;
       if (iframe.parentNode) iframe.parentNode.removeChild(iframe);
       URL.revokeObjectURL(url);
     }, 60000);
