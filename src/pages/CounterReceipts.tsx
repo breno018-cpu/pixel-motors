@@ -1700,8 +1700,9 @@ function CounterReceiptsContent() {
       const mergedOverlays = [...autoOverlays, ...manualPrev];
       const detectedVariables = extractPdfTemplateVariables(mergedOverlays, inspection.acroFields);
 
-      handleUpdateEditingTemplate({
+      const updatedTplPatch: Partial<CounterReceiptTemplate> = {
         kind: 'pdf',
+        pdfStorageKey: editingTemplate.id,
         pdfFileName: file.name,
         pdfFileSize: file.size,
         pdfPageCount: inspection.pageCount,
@@ -1709,6 +1710,18 @@ function CounterReceiptsContent() {
         pdfOverlays: mergedOverlays,
         detectedVariables,
         subtitle: `Modelo PDF Direto • ${inspection.pageCount} pág.${detectedVariables.length > 0 ? ` • ${detectedVariables.length} variável(is) detectada(s)` : ''}`,
+      };
+      handleUpdateEditingTemplate(updatedTplPatch);
+      const nextTemplates = templates.map((t) =>
+        t.id === editingTemplate.id ? { ...t, ...updatedTplPatch } : t
+      );
+      void pushCounterReceiptCloudBackup({
+        templates: nextTemplates,
+        catalogItems,
+        sequence,
+        history,
+        usedRandom4: Array.from(getUsedRandom4Codes()),
+        exclusiveAccessToken,
       });
       setPdfEditorMode('overlays');
       setPdfRevision((r) => r + 1);
