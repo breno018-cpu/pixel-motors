@@ -458,25 +458,38 @@ function CounterReceiptsContent() {
     if (hasAutoSyncedRef.current) return;
     hasAutoSyncedRef.current = true;
 
-    const hasLocalCustomTemplate = templates.some((t) => Boolean(t.pdfStorageKey || t.docxStorageKey));
-    if (hasLocalCustomTemplate) {
-      // Navegador já tem o modelo/contrato local: garante cópia atualizada na nuvem
-      void pushCounterReceiptCloudBackup({
-        templates,
-        catalogItems,
-        sequence,
-        history,
-        usedRandom4: Array.from(getUsedRandom4Codes()),
-      });
-    } else {
-      // Navegador novo (ex: produção após deploy): baixa automaticamente da nuvem
-      void (async () => {
+    void (async () => {
+      // Verifica se os binários .pdf/.docx realmente existem no IndexedDB deste navegador
+      const customTemplates = templates.filter((t) => t.kind === 'pdf' || t.kind === 'docx' || Boolean(t.pdfStorageKey || t.docxStorageKey));
+      let allBlobsPresentLocally = customTemplates.length > 0;
+      for (const tpl of customTemplates) {
+        if (tpl.kind === 'pdf' || tpl.pdfStorageKey) {
+          const b = await getPdfTemplateBlob(tpl.id);
+          if (!b || b.byteLength === 0) {
+            allBlobsPresentLocally = false;
+            break;
+          }
+        }
+      }
+
+      if (allBlobsPresentLocally) {
+        // Navegador já tem os binários no IndexedDB: garante cópia atualizada na nuvem
+        void pushCounterReceiptCloudBackup({
+          templates,
+          catalogItems,
+          sequence,
+          history,
+          usedRandom4: Array.from(getUsedRandom4Codes()),
+          exclusiveAccessToken,
+        });
+      } else {
+        // Navegador novo ou IndexedDB vazio: baixa da nuvem e restaura os binários no IndexedDB
         setIsCloudSyncing(true);
         try {
           const cloud = await pullCounterReceiptCloudBackup();
           if (cloud && Array.isArray(cloud.templates) && cloud.templates.length > 0) {
             setTemplates(cloud.templates);
-            const preferred = cloud.templates.find((t) => t.pdfStorageKey || t.docxStorageKey) || cloud.templates[0];
+            const preferred = cloud.templates.find((t) => t.kind === 'pdf' || t.pdfStorageKey || t.docxStorageKey) || cloud.templates[0];
             if (preferred?.id) setSelectedTemplateId(preferred.id);
             if (Array.isArray(cloud.catalogItems) && cloud.catalogItems.length > 0) {
               setCatalogItems(cloud.catalogItems);
@@ -499,8 +512,8 @@ function CounterReceiptsContent() {
         } finally {
           setIsCloudSyncing(false);
         }
-      })();
-    }
+      }
+    })();
   }, []);
 
   // Estado do formulário de emissão

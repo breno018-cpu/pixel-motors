@@ -31,14 +31,15 @@ export async function pushCounterReceiptCloudBackup(payload: {
   try {
     // 1. Sobe os arquivos binários (PDF / DOCX) dos modelos vinculados no IndexedDB
     for (const tpl of payload.templates) {
-      if (tpl.pdfStorageKey) {
+      const pdfKey = tpl.pdfStorageKey || (tpl.kind === 'pdf' ? tpl.id : '');
+      if (pdfKey) {
         try {
-          const buf = await getPdfTemplateBlob(tpl.pdfStorageKey);
+          const buf = (await getPdfTemplateBlob(tpl.id)) || (tpl.pdfStorageKey ? await getPdfTemplateBlob(tpl.pdfStorageKey) : null);
           if (buf && buf.byteLength > 0) {
             const blob = new Blob([buf], { type: 'application/pdf' });
             const { error } = await supabase.storage
               .from(CLOUD_BUCKET)
-              .upload(`${CLOUD_BLOBS_PREFIX}/${tpl.pdfStorageKey}.pdf`, blob, {
+              .upload(`${CLOUD_BLOBS_PREFIX}/${pdfKey}.pdf`, blob, {
                 upsert: true,
                 contentType: 'application/pdf',
                 cacheControl: '0',
@@ -50,16 +51,17 @@ export async function pushCounterReceiptCloudBackup(payload: {
         }
       }
 
-      if (tpl.docxStorageKey) {
+      const docxKey = tpl.docxStorageKey || (tpl.kind === 'docx' ? tpl.id : '');
+      if (docxKey) {
         try {
-          const buf = await getDocxTemplateBlob(tpl.docxStorageKey);
+          const buf = (await getDocxTemplateBlob(tpl.id)) || (tpl.docxStorageKey ? await getDocxTemplateBlob(tpl.docxStorageKey) : null);
           if (buf && buf.byteLength > 0) {
             const blob = new Blob([buf], {
               type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
             });
             const { error } = await supabase.storage
               .from(CLOUD_BUCKET)
-              .upload(`${CLOUD_BLOBS_PREFIX}/${tpl.docxStorageKey}.docx`, blob, {
+              .upload(`${CLOUD_BLOBS_PREFIX}/${docxKey}.docx`, blob, {
                 upsert: true,
                 contentType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
                 cacheControl: '0',
@@ -112,17 +114,18 @@ export async function pullCounterReceiptCloudBackup(): Promise<CounterReceiptClo
 
     // Restaura arquivos PDF/DOCX ausentes no IndexedDB local
     for (const tpl of parsed.templates) {
-      if (tpl.pdfStorageKey) {
+      const pdfKey = tpl.pdfStorageKey || (tpl.kind === 'pdf' ? tpl.id : '');
+      if (pdfKey) {
         try {
-          const existing = await getPdfTemplateBlob(tpl.pdfStorageKey);
+          const existing = await getPdfTemplateBlob(tpl.id);
           if (!existing || existing.byteLength === 0) {
             const { data: pdfData } = await supabase.storage
               .from(CLOUD_BUCKET)
-              .download(`${CLOUD_BLOBS_PREFIX}/${tpl.pdfStorageKey}.pdf?t=${Date.now()}`);
+              .download(`${CLOUD_BLOBS_PREFIX}/${pdfKey}.pdf?t=${Date.now()}`);
             if (pdfData) {
               const buf = await pdfData.arrayBuffer();
               if (buf.byteLength > 0) {
-                await savePdfTemplateBlob(tpl.pdfStorageKey, buf);
+                await savePdfTemplateBlob(tpl.id, buf);
               }
             }
           }
@@ -131,17 +134,18 @@ export async function pullCounterReceiptCloudBackup(): Promise<CounterReceiptClo
         }
       }
 
-      if (tpl.docxStorageKey) {
+      const docxKey = tpl.docxStorageKey || (tpl.kind === 'docx' ? tpl.id : '');
+      if (docxKey) {
         try {
-          const existing = await getDocxTemplateBlob(tpl.docxStorageKey);
+          const existing = await getDocxTemplateBlob(tpl.id);
           if (!existing || existing.byteLength === 0) {
             const { data: docxData } = await supabase.storage
               .from(CLOUD_BUCKET)
-              .download(`${CLOUD_BLOBS_PREFIX}/${tpl.docxStorageKey}.docx?t=${Date.now()}`);
+              .download(`${CLOUD_BLOBS_PREFIX}/${docxKey}.docx?t=${Date.now()}`);
             if (docxData) {
               const buf = await docxData.arrayBuffer();
               if (buf.byteLength > 0) {
-                await saveDocxTemplateBlob(tpl.docxStorageKey, buf);
+                await saveDocxTemplateBlob(tpl.id, buf);
               }
             }
           }

@@ -773,14 +773,24 @@ export function initCloudSalesRealtime() {
       )
       .subscribe();
 
-    // Re-sincroniza ao focar a janela ou reconectar à internet
+    // Re-sincroniza ao focar a janela com cooldown mínimo de 30s (evita loops de carregamento)
     if (typeof window !== 'undefined') {
+      let lastFocusSyncAt = Date.now();
+      let focusSyncInFlight = false;
       window.addEventListener('focus', () => {
-        fetchCloudSyncState().then(() => {
-          queryClient.invalidateQueries({ queryKey: ['contracts'] });
-          queryClient.invalidateQueries({ queryKey: ['cloud-monthly-sheet-v9'] });
-          queryClient.invalidateQueries({ queryKey: ['invoices'] });
-        });
+        const now = Date.now();
+        if (focusSyncInFlight || now - lastFocusSyncAt < 30_000) return;
+        lastFocusSyncAt = now;
+        focusSyncInFlight = true;
+        fetchCloudSyncState()
+          .then(() => {
+            queryClient.invalidateQueries({ queryKey: ['contracts'] });
+            queryClient.invalidateQueries({ queryKey: ['cloud-monthly-sheet-v9'] });
+            queryClient.invalidateQueries({ queryKey: ['invoices'] });
+          })
+          .finally(() => {
+            focusSyncInFlight = false;
+          });
       });
     }
   } catch (e) {

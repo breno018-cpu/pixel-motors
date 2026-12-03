@@ -14,13 +14,22 @@ export function StockSyncWatcher() {
     if (started.current) return;
     started.current = true;
 
-    const kick = (action: 'verify' | 'push') =>
-      supabase.functions
-        .invoke('sync-stock-sheet', { body: { action } })
-        .catch(() => { /* silent */ });
+    let disabled = false;
+    const kick = async (action: 'verify' | 'push') => {
+      if (disabled) return;
+      try {
+        const { error } = await supabase.functions.invoke('sync-stock-sheet', { body: { action } });
+        if (error) {
+          // Desativa na sessão se a Edge Function não existir (evita 404/CORS repetidos)
+          disabled = true;
+        }
+      } catch {
+        disabled = true;
+      }
+    };
 
-    kick('verify');
-    const interval = window.setInterval(() => kick('push'), 5 * 60_000);
+    void kick('verify');
+    const interval = window.setInterval(() => void kick('push'), 5 * 60_000);
     return () => window.clearInterval(interval);
   }, []);
   return null;

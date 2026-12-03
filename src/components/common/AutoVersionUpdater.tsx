@@ -47,8 +47,11 @@ export function AutoVersionUpdater() {
     const currentBuildId = typeof __APP_BUILD_ID__ !== 'undefined' ? __APP_BUILD_ID__ : '';
     if (!currentBuildId) return;
 
+    let lastCheckedAt = 0;
     const checkVersion = async () => {
-      if (checkingRef.current) return;
+      const now = Date.now();
+      if (checkingRef.current || now - lastCheckedAt < CHECK_INTERVAL_MS) return;
+      lastCheckedAt = now;
       checkingRef.current = true;
       try {
         const res = await fetch(`/version.json?t=${Date.now()}`, {
@@ -65,13 +68,6 @@ export function AutoVersionUpdater() {
 
         setPendingBuildId(remoteBuildId);
         setDismissed(false);
-
-        if (!isUserActivelyEditing()) {
-          setAutoUpdating(true);
-          setTimeout(() => {
-            void hardReloadForNewVersion(remoteBuildId);
-          }, 1200);
-        }
       } catch {
         // Ignora falhas momentâneas de rede
       } finally {
